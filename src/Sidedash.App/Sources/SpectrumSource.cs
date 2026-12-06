@@ -8,30 +8,50 @@ namespace Sidedash.App.Sources;
 
 /// <summary>
 /// Captures live desktop audio via system-wide WASAPI loopback, runs a 1024-point Hann-windowed FFT,
-/// and streams 16 logarithmic frequency bands (~30 Hz to ~16 kHz) at ~60 fps to the page
-/// for the Petru-style rainbow LED visualizer.
-/// Automatically follows default audio output device changes, drains cleanly on mute/silence
-/// (e.g. Wispr Flow / audio ducking), and goes idle when silent.
+/// and streams 32 logarithmic frequency bands (~30 Hz to ~10 kHz) at ~20 fps to the page
+/// for the audio spectrum visualizer.
+/// Automatically follows default audio output device changes, stops its FFT timer completely during silence,
+/// drains cleanly on mute/silence, and pauses during fullscreen D3D apps or cs2.
 /// </summary>
 internal sealed class SpectrumSource : IDisposable
 {
-    private const int FftSize = 2048;
-    private const int BandCount = 56;
-    private const int FrameMs = 16; // ~60 fps for snappy zero-lag beat response
-    private const int DeviceCheckMs = 3000;
-    private const int StallTimeoutMs = 120; // drop to idle quickly when audio stops/mutes
-    private const float SilenceThreshold = 0.00025f;
+    private const int FftSize = 1024;
+    private const int BandCount = 32;
+    private const int FrameMs = 50; // ~20 fps: smooth visualizer with ~3x less FFT/IPC/DWM load than 60 fps
+    private const int DeviceCheckMs = 5000;
+    private const int StallTimeoutMs = 180; // drop to idle quickly when audio stops/mutes
+    private const float SilenceThreshold = 0.0012f; // ~-58 dB: ignores virtual-mixer idle noise floors
+
+    private readonly record struct BandSpec(bool SubBin, int I0, int I1, float Frac, float TiltDb);
 
     private static readonly float[] Hann = BuildHann(FftSize);
+    private static readonly int[] BitRev = BuildBitRev(FftSize);
+    private static readonly float[] StageCos;
+    private static readonly float[] StageSin;
+
+    static SpectrumSource()
+    {
+        int stages = 0;
+        for (int len = 2; len <= FftSize; len <<= 1) stages++;
+        StageCos = new float[stages];
+        StageSin = new float[stages];
+        for (int s = 0, len = 2; len <= FftSize; s++, len <<= 1)
+        {
+            float ang = -2f * MathF.PI / len;
+            StageCos[s] = MathF.Cos(ang);
+            StageSin[s] = MathF.Sin(ang);
+        }
+    }
 
     private readonly Bridge _bridge;
-    private readonly object _lock = new();
+    private readonly Lock _lock = new();
+    private readonly Lock _timerLock = new();
     private readonly SemaphoreSlim _captureGate = new(1, 1);
     private readonly float[] _ring = new float[FftSize];
     private readonly float[] _re = new float[FftSize];
     private readonly float[] _im = new float[FftSize];
     private readonly float[] _bands = new float[BandCount];
-    private readonly StringBuilder _sb = new(768);
+    private readonly StringBuilder _sb = new(384);
     private readonly System.Threading.Timer _timer;
     private readonly System.Threading.Timer _deviceWatch;
     private readonly CaptureDataAvailableHandler _dataHandler;
@@ -40,10 +60,12 @@ internal sealed class SpectrumSource : IDisposable
     private string? _deviceId;
     private int _ringPos;
     private int _sampleRate = 48000;
+    private BandSpec[] _bandSpecs = BuildBandSpecs(48000);
     private float _agcPeak = 0.24f;
     private long _lastSoundTicks;
     private long _lastPacketTicks;
     private int _inTick;
+    private bool _timerActive;
     private bool _wasActive;
     private bool _pausedForGame;
     private bool _loggedFirstSignal;
@@ -60,21 +82,44 @@ internal sealed class SpectrumSource : IDisposable
     public void Start()
     {
         if (_disposed) return;
-        if (IsCs2Running())
+        if (ShouldPauseForFullscreenOrGame())
         {
             _pausedForGame = true;
-            Log.Info("spectrum: paused at startup (cs2 running)");
+            Log.Info("spectrum: paused at startup (fullscreen app/game running)");
         }
         else
         {
             _ = StartCaptureAsync();
-            _timer.Change(FrameMs, FrameMs);
         }
         _deviceWatch.Change(DeviceCheckMs, DeviceCheckMs);
     }
 
-    private static bool IsCs2Running()
+    private void ArmTimer()
     {
+        lock (_timerLock)
+        {
+            if (_disposed || _pausedForGame || _timerActive) return;
+            _timerActive = true;
+            try { _timer.Change(0, FrameMs); }
+            catch (ObjectDisposedException) { _timerActive = false; }
+        }
+    }
+
+    private void DisarmTimer()
+    {
+        lock (_timerLock)
+        {
+            if (!_timerActive) return;
+            _timerActive = false;
+            try { _timer.Change(Timeout.Infinite, Timeout.Infinite); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    private static bool ShouldPauseForFullscreenOrGame()
+    {
+        if (Native.SHQueryUserNotificationState(out var state) == 0 && state == Native.QUNS_RUNNING_D3D_FULL_SCREEN)
+            return true;
         Process[] procs;
         try { procs = Process.GetProcessesByName("cs2"); }
         catch { return false; }
@@ -101,8 +146,8 @@ internal sealed class SpectrumSource : IDisposable
     {
         if (_disposed) return;
 
-        var cs2Running = IsCs2Running();
-        if (cs2Running)
+        var shouldPause = ShouldPauseForFullscreenOrGame();
+        if (shouldPause)
         {
             if (!_pausedForGame)
             {
@@ -111,12 +156,12 @@ internal sealed class SpectrumSource : IDisposable
                 {
                     if (_disposed || _pausedForGame) return;
                     _pausedForGame = true;
-                    _timer.Change(Timeout.Infinite, Timeout.Infinite);
+                    DisarmTimer();
                     StopCapture();
                     ClearRing();
                     _wasActive = false;
                     _bridge.PostRaw("{\"type\":\"spectrum\",\"active\":false,\"bands\":[]}");
-                    Log.Info("spectrum: paused (cs2 running)");
+                    Log.Info("spectrum: paused (fullscreen app/game running)");
                 }
                 finally
                 {
@@ -129,9 +174,8 @@ internal sealed class SpectrumSource : IDisposable
         if (_pausedForGame)
         {
             _pausedForGame = false;
-            Log.Info("spectrum: resuming (cs2 closed)");
+            Log.Info("spectrum: resuming (fullscreen app/game closed)");
             await StartCaptureAsync().ConfigureAwait(false);
-            if (!_disposed && !_pausedForGame) _timer.Change(FrameMs, FrameMs);
             return;
         }
 
@@ -163,7 +207,7 @@ internal sealed class SpectrumSource : IDisposable
             var defaultId = GetDefaultRenderDeviceId();
             var recorder = await new WasapiRecorderBuilder()
                 .WithLoopbackCapture()
-                .WithBufferLength(20)
+                .WithBufferLength(40)
                 .BuildAsync()
                 .ConfigureAwait(false);
 
@@ -174,12 +218,17 @@ internal sealed class SpectrumSource : IDisposable
             }
 
             _deviceId = defaultId;
-            _sampleRate = recorder.WaveFormat.SampleRate > 0 ? recorder.WaveFormat.SampleRate : 48000;
+            var sr = recorder.WaveFormat.SampleRate > 0 ? recorder.WaveFormat.SampleRate : 48000;
+            if (sr != _sampleRate)
+            {
+                _sampleRate = sr;
+                _bandSpecs = BuildBandSpecs(sr);
+            }
             recorder.DataAvailable += _dataHandler;
             recorder.RecordingStopped += OnRecordingStopped;
             recorder.StartRecording();
             _recorder = recorder;
-            Log.Info($"spectrum: system loopback started ({_sampleRate} Hz, {recorder.WaveFormat.Channels} ch, 20ms buf)");
+            Log.Info($"spectrum: system loopback started ({_sampleRate} Hz, {recorder.WaveFormat.Channels} ch, 40ms buf)");
         }
         catch (Exception ex)
         {
@@ -237,23 +286,25 @@ internal sealed class SpectrumSource : IDisposable
 
         Volatile.Write(ref _lastPacketTicks, Environment.TickCount64);
 
-        // When WASAPI flags Silent (e.g. system mute / Wispr Flow ducking), feed zeros into the ring
-        // buffer so the FFT drains cleanly in ~21ms instead of freezing on stale samples.
         if ((flags & AudioClientBufferFlags.Silent) != 0)
         {
-            lock (_lock)
+            if (_wasActive)
             {
-                int count = Math.Min(frames, FftSize);
-                for (int f = 0; f < count; f++)
+                lock (_lock)
                 {
-                    _ring[_ringPos] = 0f;
-                    _ringPos = (_ringPos + 1) & (FftSize - 1);
+                    int count = Math.Min(frames, FftSize);
+                    for (int f = 0; f < count; f++)
+                    {
+                        _ring[_ringPos] = 0f;
+                        _ringPos = (_ringPos + 1) & (FftSize - 1);
+                    }
                 }
             }
             return;
         }
 
         var isFloat = fmt.Encoding == WaveFormatEncoding.IeeeFloat || fmt.BitsPerSample == 32;
+        float invChannels = 1f / channels;
         float peakAbs = 0f;
 
         lock (_lock)
@@ -270,7 +321,7 @@ internal sealed class SpectrumSource : IDisposable
                         : BitConverter.ToInt16(buffer.Slice(off, 2)) / 32768f;
                     sum += s;
                 }
-                float mono = sum / channels;
+                float mono = sum * invChannels;
                 float a = MathF.Abs(mono);
                 if (a > peakAbs) peakAbs = a;
                 _ring[_ringPos] = mono;
@@ -281,6 +332,7 @@ internal sealed class SpectrumSource : IDisposable
         if (peakAbs > SilenceThreshold)
         {
             Volatile.Write(ref _lastSoundTicks, Environment.TickCount64);
+            ArmTimer();
             if (!_loggedFirstSignal)
             {
                 _loggedFirstSignal = true;
@@ -313,7 +365,6 @@ internal sealed class SpectrumSource : IDisposable
         var now = Environment.TickCount64;
         var lastSound = Volatile.Read(ref _lastSoundTicks);
         var lastPacket = Volatile.Read(ref _lastPacketTicks);
-        // Active only while fresh audio packets are arriving AND non-silent audio occurred recently.
         var active = lastSound > 0
             && lastPacket > 0
             && (now - lastPacket) < StallTimeoutMs
@@ -327,12 +378,12 @@ internal sealed class SpectrumSource : IDisposable
                 ClearRing();
                 _bridge.PostRaw("{\"type\":\"spectrum\",\"active\":false,\"bands\":[]}");
             }
+            DisarmTimer();
             return;
         }
 
         _wasActive = true;
 
-        // Copy ring buffer in chronological order and apply Hann window.
         lock (_lock)
         {
             int pos = _ringPos;
@@ -345,15 +396,68 @@ internal sealed class SpectrumSource : IDisposable
 
         Fft(_re, _im);
 
-        // 56 distinct bands starting from 0 Hz up to ~10 kHz (4096-pt FFT = 11.7 Hz/bin) with fractional-bin interpolation
-        // so every bar is independent and never collapses onto duplicate bins.
-        float maxHz = MathF.Min(10000f, _sampleRate * 0.42f);
-        float binHz = (float)_sampleRate / FftSize;
+        var specs = _bandSpecs;
+        const float invNorm = 1f / (FftSize * 0.24f);
+        float frameMax = 0f;
+
+        for (int b = 0; b < BandCount; b++)
+        {
+            var sp = specs[b];
+            float mag;
+            if (sp.SubBin)
+            {
+                int k0 = sp.I0;
+                float m0 = MathF.Sqrt(_re[k0] * _re[k0] + _im[k0] * _im[k0]);
+                float m1 = MathF.Sqrt(_re[k0 + 1] * _re[k0 + 1] + _im[k0 + 1] * _im[k0 + 1]);
+                mag = (m0 * (1f - sp.Frac) + m1 * sp.Frac) * invNorm;
+            }
+            else
+            {
+                float sumSq = 0f;
+                float binPeak = 0f;
+                for (int i = sp.I0; i < sp.I1; i++)
+                {
+                    float m2 = _re[i] * _re[i] + _im[i] * _im[i];
+                    sumSq += m2;
+                    if (m2 > binPeak) binPeak = m2;
+                }
+                float rms = MathF.Sqrt(sumSq / (sp.I1 - sp.I0));
+                mag = (MathF.Sqrt(binPeak) * 0.72f + rms * 0.28f) * invNorm;
+            }
+
+            float db = 20f * MathF.Log10(mag + 1e-6f) + sp.TiltDb;
+            float val = Math.Clamp((db + 54f) / 38f, 0f, 1f);
+            _bands[b] = val;
+            if (val > frameMax) frameMax = val;
+        }
+
+        if (frameMax > _agcPeak) _agcPeak = _agcPeak * 0.65f + frameMax * 0.35f;
+        else _agcPeak = MathF.Max(0.45f, _agcPeak * 0.988f);
+
+        _sb.Clear();
+        _sb.Append("{\"type\":\"spectrum\",\"active\":true,\"bands\":[");
+        float invAgc = 1f / _agcPeak;
+        for (int b = 0; b < BandCount; b++)
+        {
+            if (b > 0) _sb.Append(',');
+            float norm = Math.Clamp(_bands[b] * invAgc, 0f, 1f);
+            norm = MathF.Pow(norm, 1.22f);
+            _sb.Append(norm.ToString("0.##", CultureInfo.InvariantCulture));
+        }
+        _sb.Append("]}");
+
+        _bridge.PostRaw(_sb.ToString());
+    }
+
+    private static BandSpec[] BuildBandSpecs(int sampleRate)
+    {
+        var specs = new BandSpec[BandCount];
+        float maxHz = MathF.Min(10000f, sampleRate * 0.42f);
+        float binHz = (float)sampleRate / FftSize;
         int half = FftSize / 2;
         const float curveK = 28f;
         float curveDenom = MathF.Pow(1f + curveK, 1.85f) - 1f;
 
-        float frameMax = 0f;
         for (int b = 0; b < BandCount; b++)
         {
             float t = (float)b / (BandCount - 1);
@@ -364,55 +468,20 @@ internal sealed class SpectrumSource : IDisposable
             float fi0 = f0 / binHz;
             float fi1 = f1 / binHz;
 
-            float mag;
             if (fi1 - fi0 < 1.25f)
             {
-                // Sub-bin width: linearly interpolate at the band center so every bar is unique.
                 float fc = Math.Clamp((fi0 + fi1) * 0.5f, 1f, half - 1.001f);
                 int k0 = (int)fc;
-                float frac = fc - k0;
-                float m0 = MathF.Sqrt(_re[k0] * _re[k0] + _im[k0] * _im[k0]);
-                float m1 = MathF.Sqrt(_re[k0 + 1] * _re[k0 + 1] + _im[k0 + 1] * _im[k0 + 1]);
-                mag = (m0 * (1f - frac) + m1 * frac) / (FftSize * 0.24f);
+                specs[b] = new BandSpec(true, k0, k0 + 1, fc - k0, 12f * t);
             }
             else
             {
                 int i0 = Math.Clamp((int)MathF.Floor(fi0), 1, half - 1);
                 int i1 = Math.Clamp((int)MathF.Ceiling(fi1), i0 + 1, half);
-                float sumSq = 0f;
-                float binPeak = 0f;
-                for (int i = i0; i < i1; i++)
-                {
-                    float m2 = _re[i] * _re[i] + _im[i] * _im[i];
-                    sumSq += m2;
-                    if (m2 > binPeak) binPeak = m2;
-                }
-                float rms = MathF.Sqrt(sumSq / (i1 - i0));
-                mag = (MathF.Sqrt(binPeak) * 0.72f + rms * 0.28f) / (FftSize * 0.24f);
+                specs[b] = new BandSpec(false, i0, i1, 0f, 12f * t);
             }
-
-            float db = 20f * MathF.Log10(mag + 1e-6f) + 12f * t;
-            float val = Math.Clamp((db + 54f) / 38f, 0f, 1f);
-            _bands[b] = val;
-            if (val > frameMax) frameMax = val;
         }
-
-        // Fast-enough AGC to keep every track punchy without flattening dynamics.
-        if (frameMax > _agcPeak) _agcPeak = _agcPeak * 0.75f + frameMax * 0.25f;
-        else _agcPeak = MathF.Max(0.45f, _agcPeak * 0.996f);
-
-        _sb.Clear();
-        _sb.Append("{\"type\":\"spectrum\",\"active\":true,\"bands\":[");
-        for (int b = 0; b < BandCount; b++)
-        {
-            if (b > 0) _sb.Append(',');
-            float norm = Math.Clamp(_bands[b] / _agcPeak, 0f, 1f);
-            norm = MathF.Pow(norm, 1.22f);
-            _sb.Append(norm.ToString("0.###", CultureInfo.InvariantCulture));
-        }
-        _sb.Append("]}");
-
-        _bridge.PostRaw(_sb.ToString());
+        return specs;
     }
 
     private static float[] BuildHann(int n)
@@ -423,15 +492,26 @@ internal sealed class SpectrumSource : IDisposable
         return w;
     }
 
-    /// <summary>In-place iterative Radix-2 Cooley-Tukey FFT.</summary>
-    private static void Fft(float[] re, float[] im)
+    private static int[] BuildBitRev(int n)
     {
-        int n = re.Length;
+        var rev = new int[n];
         for (int i = 1, j = 0; i < n; i++)
         {
             int bit = n >> 1;
             for (; (j & bit) != 0; bit >>= 1) j ^= bit;
             j ^= bit;
+            rev[i] = j;
+        }
+        return rev;
+    }
+
+    /// <summary>In-place iterative Radix-2 Cooley-Tukey FFT using precomputed bit-reversal and stage twiddles.</summary>
+    private static void Fft(float[] re, float[] im)
+    {
+        int n = re.Length;
+        for (int i = 1; i < n; i++)
+        {
+            int j = BitRev[i];
             if (i < j)
             {
                 (re[i], re[j]) = (re[j], re[i]);
@@ -439,11 +519,10 @@ internal sealed class SpectrumSource : IDisposable
             }
         }
 
-        for (int len = 2; len <= n; len <<= 1)
+        for (int s = 0, len = 2; len <= n; s++, len <<= 1)
         {
-            float ang = -2f * MathF.PI / len;
-            float wLenRe = MathF.Cos(ang);
-            float wLenIm = MathF.Sin(ang);
+            float wLenRe = StageCos[s];
+            float wLenIm = StageSin[s];
             int half = len >> 1;
 
             for (int i = 0; i < n; i += len)
@@ -469,7 +548,13 @@ internal sealed class SpectrumSource : IDisposable
 
     public void Dispose()
     {
-        _disposed = true;
+        lock (_timerLock)
+        {
+            _disposed = true;
+            _timerActive = false;
+            try { _timer.Change(Timeout.Infinite, Timeout.Infinite); }
+            catch (ObjectDisposedException) { }
+        }
         _timer.Dispose();
         _deviceWatch.Dispose();
         StopCapture();

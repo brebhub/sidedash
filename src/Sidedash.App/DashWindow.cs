@@ -111,6 +111,8 @@ internal sealed class DashWindow : Form
             core.Settings.IsPinchZoomEnabled = false;
             core.Settings.IsSwipeNavigationEnabled = false;
             core.Settings.AreHostObjectsAllowed = false;
+            try { core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low; }
+            catch (Exception) { }
             core.NewWindowRequested += (_, e) => e.Handled = true;
             core.FrameCreated += (_, e) => AttachYouTubeFrameCleaner(e.Frame);
             core.NavigationStarting += (_, e) =>
@@ -216,14 +218,23 @@ internal sealed class DashWindow : Form
     /// </summary>
     private void ApplyZoom()
     {
+        if (IsDisposed || _web.IsDisposed) return;
         var r = new Native.RECT { Left = _screenBounds.Left, Top = _screenBounds.Top, Right = _screenBounds.Right, Bottom = _screenBounds.Bottom };
         var monitor = Native.MonitorFromRect(ref r, 2 /* MONITOR_DEFAULTTONEAREST */);
         if (Native.GetDpiForMonitor(monitor, 0 /* MDT_EFFECTIVE_DPI */, out var dpi, out _) != 0 || dpi == 0) return;
         _monitorDpi = (int)dpi;
+        if (_web.CoreWebView2 is null) return;
         var windowDpi = Native.GetDpiForWindow(Handle);
         if (windowDpi == 0) return;
         var zoom = (double)dpi / windowDpi;
-        if (Math.Abs(_web.ZoomFactor - zoom) > 0.001) _web.ZoomFactor = zoom;
+        try
+        {
+            if (Math.Abs(_web.ZoomFactor - zoom) > 0.001) _web.ZoomFactor = zoom;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or COMException)
+        {
+            Log.Info($"applyZoom skipped (WebView2 controller unavailable): {ex.Message}");
+        }
     }
 
     /// <summary>Hides the window while the side monitor is absent.</summary>
@@ -273,7 +284,27 @@ internal sealed class DashWindow : Form
     {
         try
         {
-            var path = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WallPaper", null) as string;
+            var dataDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Sidedash");
+
+            if (e.Request.Uri.EndsWith("/video", StringComparison.OrdinalIgnoreCase))
+            {
+                var vidPath = Path.Combine(dataDir, "custom-bg.mp4");
+                if (!File.Exists(vidPath))
+                {
+                    e.Response = core.Environment.CreateWebResourceResponse(Stream.Null, 404, "Not Found", "");
+                    return;
+                }
+                var fs = new FileStream(vidPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                e.Response = core.Environment.CreateWebResourceResponse(fs, 200, "OK", "Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nCache-Control: no-store");
+                return;
+            }
+
+            var customBg = Path.Combine(dataDir, "custom-bg.jpg");
+            var path = File.Exists(customBg)
+                ? customBg
+                : Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Control Panel\Desktop", "WallPaper", null) as string;
             if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
                 path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Themes\TranscodedWallpaper");
             if (!File.Exists(path))

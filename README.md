@@ -4,6 +4,8 @@ A lightweight Windows desktop-layer (`WorkerW`) smart dashboard for a secondary 
 
 It sits seamlessly behind desktop icons over your real Windows wallpaper, never steals keyboard focus, has no taskbar button, and stays completely out of the way of fullscreen games.
 
+> **Modular Feature Pack (`bilbop1/sidedash`):** Looking to inspect or cherry-pick individual features (DWM/GPU perf, NOAA/NWS weather, CoreAudio switcher, SVG radial room-lights picker, 2-page emulated Stream Deck + Earnings privacy flip, optional T3 Sessions & Teleprompter overlay, or the opt-in Neon Nights theme)? See **[`docs/MODULAR_FEATURES.md`](docs/MODULAR_FEATURES.md)** for the full feature menu, visual screenshots (`docs/screenshots/`), and cherry-pick commit SHAs.
+
 ## Features
 
 - **Frosted Glass UI over your real wallpaper** — translucent dark cards with transparent gaps directly over your Windows desktop background.

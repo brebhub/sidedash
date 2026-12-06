@@ -4,9 +4,17 @@ using Sidedash.Core.Common;
 
 namespace Sidedash.App.Sources;
 
-/// <summary>CPU % from GetSystemTimes deltas between polls, GPU temperature from nvidia-smi (null when absent), free space on C:, network up/down.</summary>
-internal sealed class PcSource
+/// <summary>
+/// CPU % from GetSystemTimes deltas between polls, GPU temperature via direct in-process NVML P/Invoke
+/// (zero process spawns; falls back to nvidia-smi with a 5-minute retry cooldown if nvml.dll is absent),
+/// free space on C:, network up/down.
+/// </summary>
+internal sealed class PcSource : IDisposable
 {
+    private const int NvmlSuccess = 0;
+    private const uint NvmlTemperatureGpu = 0;
+    private static readonly TimeSpan SmiRetryBackoff = TimeSpan.FromMinutes(5);
+
     [StructLayout(LayoutKind.Sequential)]
     private struct FILETIME
     {
@@ -18,6 +26,26 @@ internal sealed class PcSource
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetSystemTimes(out FILETIME idle, out FILETIME kernel, out FILETIME user);
 
+    [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int nvmlInit_v2();
+
+    [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int nvmlShutdown();
+
+    [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int nvmlDeviceGetHandleByIndex_v2(uint index, out IntPtr device);
+
+    [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int nvmlDeviceGetTemperature(IntPtr device, uint sensorType, out uint temp);
+
+    private readonly TimeProvider _time;
+    private readonly Lock _nvmlLock = new();
+    private bool _nvmlChecked;
+    private bool _nvmlAvailable;
+    private IntPtr _nvmlDevice;
+    private DateTimeOffset _smiRetryAfter = DateTimeOffset.MinValue;
+    private bool _disposed;
+
     private ulong _idle, _total;
     private bool _haveBaseline;
 
@@ -25,6 +53,7 @@ internal sealed class PcSource
 
     public PcSource(SourceEnv env)
     {
+        _time = env.Time;
         Poller = new Poller<PcCard>("pc", TimeSpan.FromSeconds(env.Config().PcIntervalSec), Fetch, env.Bridge, env.Time);
     }
 
@@ -68,11 +97,74 @@ internal sealed class PcSource
         return Math.Clamp(pct, 0, 100);
     }
 
-    private static async Task<int?> GpuTemp(CancellationToken ct)
+    private int? TryReadNvmlTemp()
     {
+        lock (_nvmlLock)
+        {
+            if (_disposed) return null;
+            if (!_nvmlChecked)
+            {
+                _nvmlChecked = true;
+                try
+                {
+                    if (nvmlInit_v2() == NvmlSuccess && nvmlDeviceGetHandleByIndex_v2(0, out _nvmlDevice) == NvmlSuccess)
+                    {
+                        _nvmlAvailable = true;
+                        Log.Info("pc: using direct in-process NVML for GPU temperature");
+                    }
+                }
+                catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+                {
+                    _nvmlAvailable = false;
+                }
+            }
+
+            if (!_nvmlAvailable) return null;
+            try
+            {
+                return nvmlDeviceGetTemperature(_nvmlDevice, NvmlTemperatureGpu, out var temp) == NvmlSuccess
+                    ? (int)temp
+                    : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    private async Task<int?> GpuTemp(CancellationToken ct)
+    {
+        if (TryReadNvmlTemp() is { } nvmlTemp) return nvmlTemp;
+        if (_nvmlAvailable) return null;
+
+        var now = _time.GetUtcNow();
+        if (now < _smiRetryAfter) return null;
+
         var o = await ProcessRunner.Run("nvidia-smi",
             ["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"], 5000, ct);
         var first = o?.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
-        return int.TryParse(first, out var t) ? t : null;
+        if (int.TryParse(first, out var t))
+        {
+            _smiRetryAfter = DateTimeOffset.MinValue;
+            return t;
+        }
+        _smiRetryAfter = now + SmiRetryBackoff;
+        return null;
+    }
+
+    public void Dispose()
+    {
+        lock (_nvmlLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_nvmlAvailable)
+            {
+                _nvmlAvailable = false;
+                _nvmlDevice = IntPtr.Zero;
+                try { nvmlShutdown(); } catch { }
+            }
+        }
     }
 }

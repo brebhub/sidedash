@@ -23,13 +23,14 @@ internal static class MonitorLocator
             .ToList();
 
         // Exact instance first (tells two identical panels apart), then the PnP code the brief keys on.
+        // Use WorkingArea so a vertical/docked taskbar on the side monitor never clips the edge.
         foreach (var (_, path) in instances)
             foreach (var o in outputs)
-                if (o.Interface.Contains(path, StringComparison.OrdinalIgnoreCase)) return o.Screen.Bounds;
+                if (o.Interface.Contains(path, StringComparison.OrdinalIgnoreCase)) return o.Screen.WorkingArea;
 
         foreach (var (code, _) in instances)
             foreach (var o in outputs)
-                if (o.Interface.Contains($"#{code}#", StringComparison.OrdinalIgnoreCase)) return o.Screen.Bounds;
+                if (o.Interface.Contains($"#{code}#", StringComparison.OrdinalIgnoreCase)) return o.Screen.WorkingArea;
 
         return null;
     }

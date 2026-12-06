@@ -53,6 +53,13 @@ internal sealed class InputForwarder : IDisposable
     /// </summary>
     public event Action<long>? Clicked;
 
+    /// <summary>
+    /// Raised on the hook thread for vertical/horizontal mouse wheel events over the dash:
+    /// normalized dash coordinates (0..1, 0..1) and raw Win32 wheel deltas (dx &gt; 0 = right, dy &gt; 0 = up).
+    /// Routed directly into the WebView2 page via Bridge so scrolling works reliably on inactive desktop-layer windows.
+    /// </summary>
+    public event Action<double, double, int, int>? Wheel;
+
     public InputForwarder()
     {
         _proc = OnHook;
@@ -271,9 +278,18 @@ internal sealed class InputForwarder : IDisposable
             case Native.WM_MBUTTONUP: return Release(target, msg, Native.MK_MBUTTON, lp);
 
             case Native.WM_MOUSEWHEEL when overDash:
-                // Wheel messages carry screen coordinates and the delta in the high word of wParam.
-                var wp = new IntPtr((int)(info.mouseData & 0xFFFF0000) | Keys());
-                Native.PostMessage(target, msg, wp, Native.MakeLParam(info.pt.X, info.pt.Y));
+            case Native.WM_MOUSEHWHEEL when overDash:
+                var delta = unchecked((short)(info.mouseData >> 16));
+                if (delta != 0)
+                {
+                    var nx = Math.Clamp((info.pt.X - scope.Bounds.X) / (double)Math.Max(1, scope.Bounds.Width), 0.0, 1.0);
+                    var ny = Math.Clamp((info.pt.Y - scope.Bounds.Y) / (double)Math.Max(1, scope.Bounds.Height), 0.0, 1.0);
+                    int dx = 0, dy = 0;
+                    if (msg == Native.WM_MOUSEHWHEEL) dx = delta;
+                    else if ((Keys() & Native.MK_SHIFT) != 0) dx = -delta;
+                    else dy = delta;
+                    Wheel?.Invoke(nx, ny, dx, dy);
+                }
                 return true;
         }
         return false;

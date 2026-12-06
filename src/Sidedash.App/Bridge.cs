@@ -26,10 +26,21 @@ internal sealed class Bridge
         _ui = SynchronizationContext.Current ?? throw new InvalidOperationException("Bridge must be created on the UI thread");
     }
 
+    /// <summary>Detaches from the current WebView2 core safely (even if already disposed).</summary>
+    public void Detach()
+    {
+        if (_core is not null)
+        {
+            try { _core.WebMessageReceived -= OnWebMessage; }
+            catch (Exception) { }
+            _core = null;
+        }
+    }
+
     /// <summary>Binds to a (new) WebView2 core, e.g. after the window was rebuilt.</summary>
     public void Attach(CoreWebView2 core)
     {
-        if (_core is not null) _core.WebMessageReceived -= OnWebMessage;
+        Detach();
         _core = core;
         _core.WebMessageReceived += OnWebMessage;
     }
@@ -56,10 +67,13 @@ internal sealed class Bridge
 
     private void TryPost(string json)
     {
-        try { _core?.PostWebMessageAsJson(json); }
+        var core = _core;
+        if (core is null) return;
+        try { core.PostWebMessageAsJson(json); }
         catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
         {
-            Log.Error("bridge: post failed", ex);
+            Log.Error("bridge: post failed; detaching disposed core", ex);
+            Detach();
         }
     }
 

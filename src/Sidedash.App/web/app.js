@@ -43,6 +43,13 @@
     if (cls) node.classList.toggle(cls, !stale && !!normal);
   }
 
+  // ---------- optional theme override (?theme=neon or localStorage sd.theme=neon) ----------
+  try {
+    const qTheme = new URLSearchParams(location.search).get('theme');
+    const theme = qTheme || localStorage.getItem('sd.theme') || '';
+    if (theme === 'neon') document.body.classList.add('theme-neon');
+  } catch {}
+
   // ---------- fit to window ----------
   function fit() {
     $('dash').style.transform = 'scale(' + (innerWidth / 1280) + ')';
@@ -72,18 +79,30 @@
   tickClock();
   scheduleClock();
 
+  const ticksHost = $('ticks');
   const tickEls = [];
-  for (let i = 0; i < 60; i++) tickEls.push($('ticks').appendChild(el('i', i % 5 === 0 ? 'maj' : null)));
-  function tickSeconds() {
-    if (document.visibilityState !== 'visible') return;
-    const s = new Date().getSeconds();
-    for (let i = 0; i < 60; i++) {
-      tickEls[i].classList.toggle('on', i < s);
-      tickEls[i].classList.toggle('cur', i === s);
+  if (ticksHost) {
+    let lastSec = -1;
+    for (let i = 0; i < 60; i++) tickEls.push(ticksHost.appendChild(el('i', i % 5 === 0 ? 'maj' : null)));
+    function tickSeconds() {
+      if (document.visibilityState !== 'visible') return;
+      const s = new Date().getSeconds();
+      if (s === lastSec) return;
+      if (lastSec === -1 || s !== lastSec + 1) {
+        for (let i = 0; i < 60; i++) {
+          tickEls[i].classList.toggle('on', i < s);
+          tickEls[i].classList.toggle('cur', i === s);
+        }
+      } else {
+        tickEls[lastSec].classList.remove('cur');
+        tickEls[lastSec].classList.add('on');
+        tickEls[s].classList.add('cur');
+      }
+      lastSec = s;
     }
+    tickSeconds();
+    setInterval(tickSeconds, 1000);
   }
-  tickSeconds();
-  setInterval(tickSeconds, 1000);
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState === 'visible') { tickClock(); scheduleClock(); }
   });
@@ -254,8 +273,412 @@
   }
   addEventListener('resize', () => { if (lastWx) drawStrip(Array.isArray(lastWx.curve) ? lastWx.curve : []); });
 
-  // ---------- earnings ----------
+  // ---------- emulated stream deck + on-demand earnings flip ----------
+  const DECK_ICONS = {
+    gamepad: '<svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="4"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/></svg>',
+    moon: '<svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>',
+    projector: '<svg viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="10" rx="2"/><circle cx="15" cy="12" r="2.5"/><path d="M6 12h4M5 17v2M19 17v2"/></svg>',
+    ac: '<svg viewBox="0 0 24 24"><path d="M12 2v20M2 12h20M4.93 4.93l14.14 14.14M19.07 4.93 4.93 19.07"/></svg>',
+    dim: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>',
+    clip: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.2" fill="currentColor" stroke="none"/></svg>',
+    headset: '<svg viewBox="0 0 24 24"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3ZM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3Z"/></svg>',
+    pulse: '<svg viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>',
+    guide: '<svg viewBox="0 0 24 24"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>',
+    sync: '<svg viewBox="0 0 24 24"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>',
+    sunon: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><path d="M12 1v3M12 20v3M4.22 4.22l2.12 2.12M17.66 17.66l2.12 2.12M1 12h3M20 12h3M4.22 19.78l2.12-2.12M17.66 6.34l2.12-2.12"/></svg>',
+    sparkle: '<svg viewBox="0 0 24 24"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>',
+    clean: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M9 12h6"/></svg>',
+    volume: '<svg viewBox="0 0 24 24"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>',
+    refresh: '<svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>',
+    lock: '<svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>'
+  };
+
+  const DECK_PAGES = {
+    1: [
+      { id: 'ps5_gaming', title: 'Game Mode', icon: 'gamepad', color: '#38bdf8', defSub: 'Standby' },
+      { id: 'bedtime', title: 'Bedtime', icon: 'moon', color: '#fb923c', defSub: 'All Off' },
+      { id: 'projector', title: 'Projector', icon: 'projector', color: '#c084fc', defSub: 'HUD' },
+      { id: 'ac_quiet', title: 'AC Quiet', icon: 'ac', color: '#38bdf8', defSub: 'Auto' },
+      { id: 'dim_screens', title: 'Dim', icon: 'dim', color: '#34d399', defSub: '100%' },
+      { id: 'quickrec', title: 'QuickRec', icon: 'clip', color: '#f87171', defSub: 'Clip' },
+      { id: 'headset', title: 'Audio Out', icon: 'headset', color: '#f472b6', defSub: 'Switch' },
+      { id: 'fleet_health', title: 'Fleet', icon: 'pulse', color: '#34d399', defSub: 'Check' }
+    ],
+    2: [
+      { id: 'daily_guide', title: 'Dashboard', icon: 'guide', color: '#38bdf8', defSub: 'Local' },
+      { id: 'wake_mouse', title: 'Wake Mouse', icon: 'sync', color: '#60a5fa', defSub: 'KVM' },
+      { id: 'all_lights_on', title: 'All On', icon: 'sunon', color: '#fbbf24', defSub: 'Morning' },
+      { id: 'ambient_scene', title: 'Ambient', icon: 'sparkle', color: '#f472b6', defSub: 'Scene' },
+      { id: 'clean_desk', title: 'Clean Desk', icon: 'clean', color: '#c084fc', defSub: 'Rec Mode' },
+      { id: 'soundboard', title: 'SFX', icon: 'volume', color: '#fb923c', defSub: 'Sound' },
+      { id: 'reload_dash', title: 'Reload', icon: 'refresh', color: '#34d399', defSub: 'SideDash' },
+      { id: 'lock_fleet', title: 'Lock All', icon: 'lock', color: '#f87171', defSub: 'Workstation' }
+    ]
+  };
+
+  let deckPage = 1;
+  let deckSlide = 0; // 0 = Page 1, 1 = Page 2, 2 = Earnings
+  let deckShowingEarnings = false;
+  let deckDefaultApplied = false;
+  let deckReturnTimer = null;
+  let deckToastTimer = null;
+  let deckFiringId = '';
+  let lastDeckState = null;
+
+  // Pixel-tracked 3-slide horizontal carousel state (#elTrack)
+  let deckPosPx = 0;
+  let deckTargetPx = 0;
+  let deckRaf = 0;
+  let deckLastFrame = 0;
+  let deckTau = 74;
+  let deckDragging = false;
+  let deckGestureStartSlide = 0;
+  let deckSnapTimer = null;
+  let deckLastScrollAt = 0;
+  let deckPointerDownUntil = 0;
+  let deckClickLockUntil = 0;
+
+  function getDeckSlideWidth() {
+    const vp = $('elViewport') || $('elCard');
+    return (vp && vp.clientWidth > 40) ? vp.clientWidth : 400;
+  }
+
+  function applyDeckTrackTransform(px) {
+    const tr = $('elTrack');
+    if (tr) tr.style.transform = 'translate3d(' + (-px).toFixed(2) + 'px,0,0)';
+  }
+
+  function stopDeckRaf() {
+    if (deckRaf) {
+      cancelAnimationFrame(deckRaf);
+      deckRaf = 0;
+    }
+  }
+
+  function tickDeckCarousel(now) {
+    const dt = deckLastFrame ? Math.min(48, Math.max(1, now - deckLastFrame)) : 16.67;
+    deckLastFrame = now;
+    const alpha = 1 - Math.exp(-dt / Math.max(12, deckTau));
+    deckPosPx += (deckTargetPx - deckPosPx) * alpha;
+
+    if (Math.abs(deckTargetPx - deckPosPx) < 0.35) {
+      deckPosPx = deckTargetPx;
+      applyDeckTrackTransform(Math.round(deckPosPx));
+      deckRaf = 0;
+      deckLastFrame = 0;
+      return;
+    }
+    applyDeckTrackTransform(deckPosPx);
+    deckRaf = requestAnimationFrame(tickDeckCarousel);
+  }
+
+  function kickDeckRaf() {
+    if (!deckRaf) {
+      deckLastFrame = performance.now();
+      deckRaf = requestAnimationFrame(tickDeckCarousel);
+    }
+  }
+
+  function goToDeckSlide(slideIdx, immediate) {
+    const clamped = Math.max(0, Math.min(2, Math.round(slideIdx)));
+    deckSlide = clamped;
+    deckDragging = false;
+    clearTimeout(deckSnapTimer);
+
+    const showEarn = clamped === 2;
+    deckShowingEarnings = showEarn;
+    if (!showEarn) deckPage = clamped + 1;
+
+    const card = $('elCard');
+    if (card) card.classList.toggle('deck-mode', !showEarn);
+
+    clearTimeout(deckReturnTimer);
+    if (showEarn) {
+      armEarningsAutoReturn();
+    } else if (isEarningsRevealed()) {
+      lockEarnings();
+    }
+
+    const w = getDeckSlideWidth();
+    deckTargetPx = clamped * w;
+    deckTau = 74;
+    if (immediate) {
+      stopDeckRaf();
+      deckPosPx = deckTargetPx;
+      applyDeckTrackTransform(Math.round(deckPosPx));
+    } else {
+      kickDeckRaf();
+    }
+  }
+
+  window.addEventListener('resize', () => {
+    if (deckDragging) return;
+    const w = getDeckSlideWidth();
+    deckTargetPx = deckSlide * w;
+    deckPosPx = deckTargetPx;
+    stopDeckRaf();
+    applyDeckTrackTransform(Math.round(deckPosPx));
+  });
+  window.addEventListener('pointerup', () => { deckPointerDownUntil = 0; });
+  window.addEventListener('pointercancel', () => { deckPointerDownUntil = 0; });
+
+  function setDeckView(showEarnings, immediate) {
+    if (showEarnings) {
+      goToDeckSlide(2, !!immediate);
+    } else {
+      goToDeckSlide(deckPage === 2 ? 1 : 0, !!immediate);
+    }
+  }
+
+  function armEarningsAutoReturn() {
+    clearTimeout(deckReturnTimer);
+    if (lastDeckState && lastDeckState.defaultDeckView === false) return;
+    deckReturnTimer = setTimeout(() => {
+      if (deckShowingEarnings && !isEarningsRevealed()) {
+        setDeckView(false);
+      } else if (deckShowingEarnings) {
+        armEarningsAutoReturn();
+      }
+    }, 20000);
+  }
+
+  function showDeckToast(text, isErr) {
+    const lbls = [$('deckLbl'), $('deckLbl2')].filter(Boolean);
+    if (!lbls.length) return;
+    clearTimeout(deckToastTimer);
+    lbls.forEach(lbl => {
+      lbl.textContent = text;
+      lbl.classList.toggle('toast', !isErr);
+      lbl.classList.toggle('toast-err', !!isErr);
+    });
+    deckToastTimer = setTimeout(() => {
+      if ($('deckLbl')) {
+        $('deckLbl').textContent = 'Stream Deck';
+        $('deckLbl').classList.remove('toast', 'toast-err');
+      }
+      if ($('deckLbl2')) {
+        $('deckLbl2').textContent = 'Stream Deck · Page 2';
+        $('deckLbl2').classList.remove('toast', 'toast-err');
+      }
+    }, 3400);
+  }
+
+  function tileLive(id) {
+    const b = (lastDeckState && lastDeckState.bridge) || {};
+    const a = (lastDeckState && lastDeckState.audio) || {};
+    if (id === 'ps5_gaming') {
+      const g = b.gaming || {};
+      return { sub: g.label || 'Standby', on: !!g.active };
+    }
+    if (id === 'projector') {
+      const p = b.projector || {};
+      return { sub: p.label || 'HUD', on: !!p.on };
+    }
+    if (id === 'ac_quiet') {
+      const ac = b.ac || {};
+      return { sub: ac.label || 'Auto', on: !!ac.quiet };
+    }
+    if (id === 'dim_screens') {
+      const m = b.monitors || {};
+      return { sub: m.label || '100%', on: !!m.dimmed };
+    }
+    if (id === 'headset') {
+      return { sub: a.label || 'Switch', on: !!a.isHeadset };
+    }
+    if (id === 'fleet_health') {
+      const f = b.fleet || {};
+      const color = f.fail > 0 ? '#f87171' : (f.warn > 0 ? '#fbbf24' : '#34d399');
+      return { sub: f.label || 'Check', on: (f.total || 0) > 0, color };
+    }
+    return { sub: null, on: false };
+  }
+
+  function renderDeckPageInto(grid, pageNum) {
+    if (!grid) return;
+    grid.textContent = '';
+    const items = DECK_PAGES[pageNum] || DECK_PAGES[1];
+    items.forEach(item => {
+      const live = tileLive(item.id);
+      const col = live.color || item.color;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'dkey' + (live.on ? ' on' : '') + (deckFiringId === item.id ? ' firing' : '');
+      btn.style.setProperty('--kc', col);
+      btn.innerHTML =
+        '<i class="dkey-led"></i>' +
+        '<span class="dkey-ico">' + (DECK_ICONS[item.icon] || '') + '</span>' +
+        '<span class="dkey-ttl ell">' + item.title + '</span>' +
+        '<span class="dkey-sub mono ell">' + (live.sub || item.defSub) + '</span>';
+      btn.addEventListener('pointerdown', () => {
+        const t = performance.now();
+        deckPointerDownUntil = t + 2500;
+        deckClickLockUntil = t + 180;
+      });
+      btn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        deckPointerDownUntil = 0;
+        deckClickLockUntil = performance.now() + 180;
+        deckFiringId = item.id;
+        btn.classList.add('firing');
+        showDeckToast(item.title + '...', false);
+        send('deck.action', { id: item.id });
+        setTimeout(() => {
+          if (deckFiringId === item.id) deckFiringId = '';
+          btn.classList.remove('firing');
+        }, 420);
+      });
+      grid.appendChild(btn);
+    });
+  }
+
+  function drawDeckGrid() {
+    const f = (lastDeckState && lastDeckState.bridge && lastDeckState.bridge.fleet) || {};
+    const isFail = (f.fail || 0) > 0;
+    const isWarn = !isFail && (f.warn || 0) > 0;
+    [$('deckDot'), $('deckDot2')].forEach(dot => {
+      if (!dot) return;
+      dot.classList.toggle('fail', isFail);
+      dot.classList.toggle('warn', isWarn);
+    });
+
+    renderDeckPageInto($('deckGrid'), 1);
+    renderDeckPageInto($('deckGrid2'), 2);
+  }
+
+  function renderDeck(msg) {
+    lastDeckState = msg && msg.data ? msg.data : null;
+    if (!deckDefaultApplied && lastDeckState && typeof lastDeckState.defaultDeckView === 'boolean') {
+      deckDefaultApplied = true;
+      setDeckView(!lastDeckState.defaultDeckView, true);
+    }
+    drawDeckGrid();
+  }
+
+  function renderDeckToast(msg) {
+    const d = msg && msg.data;
+    if (!d || !d.message) return;
+    showDeckToast(d.message, d.ok === false);
+  }
+
+  if ($('elCard')) {
+    $('elCard').addEventListener('click', e => {
+      const pageBtn = e.target.closest('button[data-dpage]');
+      if (pageBtn) {
+        e.stopPropagation();
+        goToDeckSlide(pageBtn.dataset.dpage === '2' ? 1 : 0, false);
+        return;
+      }
+      const flipBtn = e.target.closest('button[data-dslide="2"]');
+      if (flipBtn) {
+        e.stopPropagation();
+        goToDeckSlide(2, false);
+        return;
+      }
+    });
+  }
+  if ($('earnToDeck')) $('earnToDeck').addEventListener('click', e => { e.stopPropagation(); setDeckView(false); });
+  drawDeckGrid();
+  applyDeckTrackTransform(0);
+
+  // ---------- earnings (censored by default; 3 clicks reveals for 10s; click bars to inspect days) ----------
   const DOW = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+  const EL_REVEAL_MS = 10000;
+  const EL_TAP_WINDOW_MS = 2500;
+  let lastEarningsMsg = null;
+  let elRevealedUntil = 0;
+  let elSelectedDate = null;
+  let elTapCount = 0;
+  let elTapResetTimer = null;
+  let elRevealTick = null;
+
+  function isEarningsRevealed() {
+    return Date.now() < elRevealedUntil;
+  }
+
+  function updateEarningsPrivacyUi() {
+    const card = $('elCard');
+    if (!card) return;
+    const revealed = isEarningsRevealed();
+    card.classList.toggle('revealed', revealed);
+    card.classList.toggle('masked', !revealed);
+
+    const pips = $('elPips') ? $('elPips').querySelectorAll('i') : [];
+    pips.forEach((p, idx) => p.classList.toggle('lit', !revealed && idx < elTapCount));
+
+    const bar = $('elTimerBar');
+    const cd = $('elCd');
+    if (revealed) {
+      const remMs = Math.max(0, elRevealedUntil - Date.now());
+      const pct = Math.max(0, Math.min(100, (remMs / EL_REVEAL_MS) * 100));
+      if (bar) bar.style.width = pct.toFixed(1) + '%';
+      if (cd) cd.textContent = Math.ceil(remMs / 1000) + 's';
+    } else {
+      if (bar) bar.style.width = '0%';
+      if (cd) cd.textContent = '';
+    }
+  }
+
+  function lockEarnings() {
+    elRevealedUntil = 0;
+    elSelectedDate = null;
+    elTapCount = 0;
+    clearTimeout(elTapResetTimer);
+    clearInterval(elRevealTick);
+    elRevealTick = null;
+    updateEarningsPrivacyUi();
+    if (lastEarningsMsg) renderEarnings(lastEarningsMsg);
+  }
+
+  function unlockEarningsFor10s() {
+    elTapCount = 0;
+    elSelectedDate = null;
+    clearTimeout(elTapResetTimer);
+    elRevealedUntil = Date.now() + EL_REVEAL_MS;
+    updateEarningsPrivacyUi();
+    if (lastEarningsMsg) renderEarnings(lastEarningsMsg);
+    clearInterval(elRevealTick);
+    elRevealTick = setInterval(() => {
+      if (!isEarningsRevealed()) {
+        lockEarnings();
+      } else {
+        updateEarningsPrivacyUi();
+      }
+    }, 100);
+  }
+
+  if ($('elPriv')) {
+    $('elPriv').addEventListener('click', (e) => {
+      if (!isEarningsRevealed()) return;
+      e.stopPropagation();
+      lockEarnings();
+    });
+  }
+
+  if ($('elCard')) {
+    $('elCard').addEventListener('click', () => {
+      if (!deckShowingEarnings || deckSlide !== 2 || deckDragging || performance.now() - deckLastScrollAt < 180) return;
+      armEarningsAutoReturn();
+      if (isEarningsRevealed()) return;
+      elTapCount += 1;
+      clearTimeout(elTapResetTimer);
+      if (elTapCount >= 3) {
+        unlockEarningsFor10s();
+      } else {
+        updateEarningsPrivacyUi();
+        elTapResetTimer = setTimeout(() => {
+          elTapCount = 0;
+          updateEarningsPrivacyUi();
+        }, EL_TAP_WINDOW_MS);
+      }
+    });
+  }
+
+  function formatShortDate(iso) {
+    const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(iso || '');
+    if (!m) return iso || '';
+    const dt = new Date(+m[1], +m[2] - 1, +m[3]);
+    return dt.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+  }
 
   function earningsProblem(msg) {
     const d = msg.data;
@@ -273,28 +696,48 @@
   }
 
   function renderEarnings(msg) {
+    lastEarningsMsg = msg;
     const d = msg.data;
     const problem = earningsProblem(msg);
     $('elAlert').textContent = problem;
-    $('elToday').parentNode.parentNode.classList.toggle('bad', !!problem);
+    if ($('elCard')) $('elCard').classList.toggle('bad', !!problem);
+    updateEarningsPrivacyUi();
     if (!d) return;
 
+    const revealed = isEarningsRevealed();
+    const days = Array.isArray(d.last7) ? d.last7 : [];
+    const selDay = revealed && elSelectedDate ? days.find(x => x.date === elSelectedDate) : null;
+
+    const dayTag = $('elDayTag');
+    if (dayTag) {
+      if (revealed && selDay && !selDay.isToday) {
+        dayTag.textContent = formatShortDate(selDay.date);
+        dayTag.classList.add('show');
+      } else {
+        dayTag.textContent = '';
+        dayTag.classList.remove('show');
+      }
+    }
+
+    const displayAmt = selDay ? selDay.amount : d.today;
     const bigEl = $('elToday');
     bigEl.textContent = '';
-    if (isNum(d.today)) {
-      const parts = d.today.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).split('.');
+    if (!revealed) {
+      bigEl.appendChild(document.createTextNode('$•••'));
+      bigEl.appendChild(el('span', 'cents', '.••'));
+    } else if (isNum(displayAmt)) {
+      const parts = displayAmt.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).split('.');
       bigEl.appendChild(document.createTextNode('$' + parts[0]));
       bigEl.appendChild(el('span', 'cents', '.' + parts[1]));
     } else {
       bigEl.textContent = '—';
     }
 
-    $('elReady').textContent = money(d.readyToPayOut);
+    $('elReady').textContent = revealed ? money(d.readyToPayOut) : '$••••';
 
-    const days = Array.isArray(d.last7) ? d.last7 : [];
     const total = days.reduce((t, x) => t + (isNum(x.amount) ? x.amount : 0), 0);
     const avg = days.length ? total / days.length : null;
-    $('elAvg').textContent = avg != null ? money(avg) : '—';
+    $('elAvg').textContent = revealed ? (avg != null ? money(avg) : '—') : '$•••';
 
     const max = Math.max.apply(null, days.map(x => isNum(x.amount) ? x.amount : 0).concat([0]));
     const avgLine = $('elAvgLine');
@@ -308,14 +751,255 @@
     const bars = $('elBars'), labels = $('elDays');
     bars.textContent = ''; labels.textContent = '';
     days.forEach(x => {
-      const b = el('i', x.isToday ? 'today' : '');
+      const isSel = !!(selDay && selDay.date === x.date && !x.isToday);
+      const b = el('i', (x.isToday ? 'today ' : '') + (isSel ? 'sel' : ''));
       const pct = max > 0 && isNum(x.amount) ? Math.max(6, x.amount / max * 100) : 6;
       b.style.height = pct + '%';
+
+      const onPickDay = (e) => {
+        if (!isEarningsRevealed()) return;
+        e.stopPropagation();
+        elSelectedDate = (elSelectedDate === x.date || x.isToday) ? null : x.date;
+        renderEarnings(lastEarningsMsg);
+      };
+      b.addEventListener('click', onPickDay);
       bars.appendChild(b);
+
       const m = /^(\d{4})-(\d\d)-(\d\d)/.exec(x.date || '');
       const wd = m ? DOW[new Date(+m[1], +m[2] - 1, +m[3]).getDay()] : '';
-      const s = el('span', (x.isToday ? 'today ' : '') + (x.partial ? 'part' : ''), wd);
+      const s = el('span', (x.isToday ? 'today ' : '') + (x.partial ? 'part ' : '') + (isSel ? 'sel' : ''), wd);
+      s.addEventListener('click', onPickDay);
       labels.appendChild(s);
+    });
+  }
+
+  // ---------- optional T3 sessions switcher (activates automatically when T3SessionsUrl is configured) ----------
+  const T3_TARGET_KEY = 'sidedash_t3_target';
+  const T3_PAGE_SIZE = 36;
+  let lastT3Data = null;
+  let t3Enabled = false;
+  let t3UserChoseDates = false;
+  let t3Filter = 'all';
+  let t3Target = 'pc';
+  try {
+    const saved = localStorage.getItem(T3_TARGET_KEY);
+    if (saved === 'pc' || saved === 'mac') t3Target = saved;
+  } catch {}
+  let t3Limit = T3_PAGE_SIZE;
+  let lastT3Sig = '';
+  let t3ScrollBusyUntil = 0;
+  let t3DeferredTimer = null;
+
+  function setUpCardMode(showT3) {
+    const card = $('upCard');
+    if (card) card.classList.toggle('t3-mode', !!showT3);
+    if ($('upToT3')) $('upToT3').classList.toggle('hide', !t3Enabled);
+  }
+  if ($('t3ToUp')) $('t3ToUp').addEventListener('click', () => { t3UserChoseDates = true; setUpCardMode(false); });
+  if ($('upToT3')) $('upToT3').addEventListener('click', () => { t3UserChoseDates = false; setUpCardMode(true); });
+
+  function syncT3DestUi() {
+    const wrap = $('t3Dest');
+    if (!wrap) return;
+    wrap.querySelectorAll('button[data-dest]').forEach(btn => {
+      btn.classList.toggle('sel', btn.dataset.dest === t3Target);
+    });
+  }
+  syncT3DestUi();
+
+  if ($('t3Dest')) {
+    $('t3Dest').addEventListener('click', e => {
+      const b = e.target.closest('button[data-dest]');
+      if (!b) return;
+      const next = b.dataset.dest === 'mac' ? 'mac' : 'pc';
+      if (next === t3Target) return;
+      t3Target = next;
+      try { localStorage.setItem(T3_TARGET_KEY, t3Target); } catch {}
+      syncT3DestUi();
+    });
+  }
+
+  function t3DayBucket(tsSec) {
+    if (!tsSec) return '';
+    const d = new Date(tsSec * 1000);
+    const now = new Date();
+    const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const startItem = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const days = Math.round((startToday - startItem) / 86400000);
+    if (days <= 0) return 'Today';
+    if (days === 1) return 'Yesterday';
+    if (days < 7) return days + ' days ago';
+    return 'Earlier';
+  }
+
+  function renderT3Sessions(msg, forceRebuild) {
+    const d = msg && msg.data ? msg.data : null;
+    if (d) {
+      if (d.enabled === false) {
+        t3Enabled = false;
+        setUpCardMode(false);
+        return;
+      }
+      t3Enabled = true;
+      lastT3Data = d;
+      if (!t3UserChoseDates) setUpCardMode(true);
+      else if ($('upToT3')) $('upToT3').classList.remove('hide');
+    }
+    const data = lastT3Data;
+    const list = $('t3List');
+    if (!list) return;
+
+    const counts = (data && data.counts) || { needsYou: 0, working: 0, ready: 0, total: 0 };
+    if ($('t3CntNeeds')) $('t3CntNeeds').textContent = counts.needsYou || 0;
+    if ($('t3CntWork')) $('t3CntWork').textContent = counts.working || 0;
+    if ($('t3CntReady')) $('t3CntReady').textContent = counts.ready || 0;
+
+    const badge = $('t3Badge');
+    if (badge) {
+      badge.className = 't3-badge mono';
+      if (counts.needsYou > 0) {
+        badge.classList.add('needs');
+        badge.textContent = counts.needsYou + ' need';
+      } else if (counts.working > 0) {
+        badge.classList.add('work');
+        badge.textContent = counts.working + ' live';
+      } else {
+        badge.textContent = '';
+      }
+    }
+
+    let items = (data && Array.isArray(data.items)) ? data.items : [];
+    if (t3Filter === 'needs') items = items.filter(x => x.state === 'needs_you');
+    else if (t3Filter === 'active') items = items.filter(x => x.state === 'needs_you' || x.state === 'working');
+
+    const visible = items.slice(0, t3Limit);
+    const sig = t3Filter + '|' + t3Limit + '|' + items.length + '|' + visible.map(x =>
+      (x.envId || '') + ':' + x.threadId + ':' + x.state + ':' + x.reason + ':' + x.ago + ':' + x.title
+    ).join('\n');
+    if (!forceRebuild && sig === lastT3Sig) return;
+    if (!forceRebuild && performance.now() < t3ScrollBusyUntil) {
+      clearTimeout(t3DeferredTimer);
+      t3DeferredTimer = setTimeout(() => renderT3Sessions(null, false), Math.max(80, t3ScrollBusyUntil - performance.now() + 40));
+      return;
+    }
+    lastT3Sig = sig;
+
+    const prevScroll = list.scrollTop;
+    list.textContent = '';
+
+    if (!items.length) {
+      const emptyMsg = t3Filter === 'needs' ? 'Nothing waiting on you'
+        : t3Filter === 'active' ? 'No active sessions right now'
+        : 'No recent parent T3 sessions';
+      list.appendChild(el('li', 'empty', emptyMsg));
+      return;
+    }
+
+    let lastBucket = 'Today';
+    visible.forEach((item, idx) => {
+      if (idx > 0 && item.state !== 'needs_you' && item.state !== 'working') {
+        const bucket = t3DayBucket(item.ts);
+        if (bucket && bucket !== lastBucket) {
+          lastBucket = bucket;
+          const sep = el('li', 't3-sep mono');
+          sep.appendChild(document.createTextNode(bucket));
+          sep.appendChild(el('i'));
+          list.appendChild(sep);
+        }
+      }
+
+      const stCls = item.state === 'needs_you' ? 'st-needs'
+        : item.state === 'working' ? 'st-work'
+        : item.state === 'ready' ? 'st-ready' : 'st-idle';
+      const dotCls = item.state === 'needs_you' ? 'dot t3d-needs'
+        : item.state === 'working' ? 'dot t3d-work'
+        : item.state === 'ready' ? 'dot t3d-ready' : 'dot t3d-idle';
+      const li = el('li', stCls);
+      if (item.color) li.style.setProperty('--pc', item.color);
+
+      const icoWrap = el('div', 't3-ico');
+      if (item.icon) {
+        const img = document.createElement('img');
+        img.src = item.icon;
+        img.alt = item.project || '';
+        icoWrap.appendChild(img);
+      } else {
+        icoWrap.appendChild(el('span', 't3-mono', (item.project || 'T').slice(0, 1).toUpperCase()));
+      }
+      icoWrap.appendChild(el('i', dotCls));
+      li.appendChild(icoWrap);
+
+      const mid = el('div');
+      mid.appendChild(el('div', 'ttl ell', item.title || 'Untitled'));
+      const metaRow = el('div', 'meta-row');
+      metaRow.appendChild(el('span', 'meta ell', item.project || 'General'));
+      const hostKey = item.host === 'mac' ? 'mac' : (item.host === 'laptop' ? 'laptop' : 'pc');
+      const hostLbl = item.hostLabel || (hostKey === 'mac' ? 'Mac' : hostKey === 'laptop' ? 'Laptop' : 'PC');
+      metaRow.appendChild(el('span', 't3-host mono h-' + hostKey, hostLbl));
+      mid.appendChild(metaRow);
+      li.appendChild(mid);
+
+      const right = el('div', 't3-right');
+      const pill = el('span', 't3-pill', item.reason || item.state);
+      right.appendChild(pill);
+      right.appendChild(el('span', 't3-ago mono', item.ago || ''));
+      li.appendChild(right);
+
+      li.addEventListener('click', () => {
+        const dest = t3Target;
+        const flashCls = dest === 'mac' ? 'flash-mac' : 'flash-pc';
+        const origText = item.reason || item.state;
+        li.classList.remove('flash-mac', 'flash-pc');
+        li.classList.add(flashCls);
+        pill.textContent = dest === 'mac' ? '→ Mac' : '→ PC';
+        setTimeout(() => {
+          li.classList.remove(flashCls);
+          pill.textContent = origText;
+        }, 900);
+        send('t3.open', {
+          threadId: item.threadId,
+          envId: item.envId || '',
+          project: item.project || '',
+          target: dest
+        });
+      });
+      list.appendChild(li);
+    });
+
+    if (visible.length < items.length) {
+      list.appendChild(el('li', 't3-end mono', 'Scroll for more (' + visible.length + ' / ' + items.length + ')'));
+    } else if (items.length > 6) {
+      const days = (data && data.windowDays) || 7;
+      list.appendChild(el('li', 't3-end mono', 'Last ' + days + ' days · ' + items.length + ' sessions'));
+    }
+
+    if (prevScroll > 0) list.scrollTop = prevScroll;
+  }
+
+  if ($('t3List')) {
+    $('t3List').addEventListener('scroll', () => {
+      const list = $('t3List');
+      if (!list || !lastT3Data || !Array.isArray(lastT3Data.items)) return;
+      if (t3Limit >= lastT3Data.items.length) return;
+      if (list.scrollTop + list.clientHeight >= list.scrollHeight - 150) {
+        t3Limit = Math.min(lastT3Data.items.length, t3Limit + 12);
+        renderT3Sessions(null, true);
+      }
+    }, { passive: true });
+  }
+
+  if ($('t3Filt')) {
+    $('t3Filt').addEventListener('click', e => {
+      const b = e.target.closest('button[data-f]');
+      if (!b) return;
+      t3Filter = b.dataset.f;
+      t3Limit = T3_PAGE_SIZE;
+      $('t3Filt').querySelectorAll('button').forEach(x => x.classList.toggle('sel', x === b));
+      if ($('t3List')) {
+        resetSmoothScroll($('t3List'));
+        $('t3List').scrollTop = 0;
+      }
+      renderT3Sessions(null, true);
     });
   }
 
@@ -447,6 +1131,137 @@
   });
 
   let sceneSig = '';
+
+  function setRadialOpen(open) {
+    const ov = $('ltRadial');
+    if (!ov) return;
+    ov.classList.toggle('open', !!open);
+    ov.setAttribute('aria-hidden', open ? 'false' : 'true');
+  }
+  if ($('ltRadBtn')) $('ltRadBtn').addEventListener('click', () => setRadialOpen(!$('ltRadial').classList.contains('open')));
+  if ($('ltRadClose')) $('ltRadClose').addEventListener('click', () => setRadialOpen(false));
+
+  function buildRadialSvg(targets, activeIdx) {
+    const svg = $('ltRadSvg');
+    if (!svg || !targets.length) return;
+    const ns = 'http://www.w3.org/2000/svg';
+    svg.textContent = '';
+
+    const ringItems = targets.slice(1);
+    const n = ringItems.length;
+    const rIn = 52, rOut = 136, gapDeg = 3.5;
+
+    function polar(r, deg) {
+      const rad = (deg - 90) * Math.PI / 180;
+      return [r * Math.cos(rad), r * Math.sin(rad)];
+    }
+
+    function wedgePath(a0, a1) {
+      const [x1, y1] = polar(rOut, a0);
+      const [x2, y2] = polar(rOut, a1);
+      const [x3, y3] = polar(rIn, a1);
+      const [x4, y4] = polar(rIn, a0);
+      const large = (a1 - a0) > 180 ? 1 : 0;
+      return `M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${rOut} ${rOut} 0 ${large} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} L ${x3.toFixed(1)} ${y3.toFixed(1)} A ${rIn} ${rIn} 0 ${large} 0 ${x4.toFixed(1)} ${y4.toFixed(1)} Z`;
+    }
+
+    if (n > 0) {
+      const step = 360 / n;
+      ringItems.forEach((t, idx) => {
+        const targetIdx = idx + 1;
+        const sel = targetIdx === activeIdx;
+        const centerDeg = idx * step;
+        const a0 = centerDeg - step / 2 + gapDeg / 2;
+        const a1 = centerDeg + step / 2 - gapDeg / 2;
+        const col = t.on && t.colorHex ? t.colorHex : '#475569';
+
+        const g = document.createElementNS(ns, 'g');
+        g.setAttribute('class', 'rad-slice');
+
+        const path = document.createElementNS(ns, 'path');
+        path.setAttribute('d', wedgePath(a0, a1));
+        path.setAttribute('fill', t.on ? col : 'rgba(255,255,255,0.06)');
+        path.setAttribute('fill-opacity', t.on ? (sel ? '0.34' : '0.20') : (sel ? '0.16' : '0.07'));
+        path.setAttribute('stroke', sel ? '#f8fafc' : (t.on ? col : 'rgba(255,255,255,0.14)'));
+        path.setAttribute('stroke-width', sel ? '2.2' : '1.1');
+        g.appendChild(path);
+
+        const [lx, ly] = polar((rIn + rOut) / 2, centerDeg);
+        const dot = document.createElementNS(ns, 'circle');
+        dot.setAttribute('cx', lx.toFixed(1));
+        dot.setAttribute('cy', (ly - 14).toFixed(1));
+        dot.setAttribute('r', '3.6');
+        dot.setAttribute('fill', t.on ? col : 'rgba(148,163,184,0.35)');
+        g.appendChild(dot);
+
+        const lbl = document.createElementNS(ns, 'text');
+        lbl.setAttribute('class', 'rad-lbl');
+        lbl.setAttribute('x', lx.toFixed(1));
+        lbl.setAttribute('y', (ly + 1).toFixed(1));
+        lbl.textContent = t.label;
+        g.appendChild(lbl);
+
+        const sub = document.createElementNS(ns, 'text');
+        sub.setAttribute('class', 'rad-sub');
+        sub.setAttribute('x', lx.toFixed(1));
+        sub.setAttribute('y', (ly + 14).toFixed(1));
+        sub.textContent = t.available === false ? 'Off' : (t.on ? (isNum(t.brightnessPct) ? Math.round(t.brightnessPct) + '%' : 'On') : 'Off');
+        g.appendChild(sub);
+
+        g.addEventListener('click', () => {
+          send('lights.target.set', { index: targetIdx });
+          setRadialOpen(false);
+        });
+        g.addEventListener('contextmenu', e => {
+          e.preventDefault();
+          send('lights.toggle', { index: targetIdx });
+        });
+        svg.appendChild(g);
+      });
+    }
+
+    // Center hub = target 0 (e.g. "All Lights")
+    const hub = targets[0];
+    const hubSel = activeIdx === 0;
+    const hubCol = hub.on && hub.colorHex ? hub.colorHex : '#475569';
+    const hg = document.createElementNS(ns, 'g');
+    hg.setAttribute('class', 'rad-slice');
+
+    const hc = document.createElementNS(ns, 'circle');
+    hc.setAttribute('cx', '0');
+    hc.setAttribute('cy', '0');
+    hc.setAttribute('r', String(rIn - 6));
+    hc.setAttribute('fill', hub.on ? hubCol : '#131621');
+    hc.setAttribute('fill-opacity', hub.on ? (hubSel ? '0.42' : '0.24') : '0.92');
+    hc.setAttribute('stroke', hubSel ? '#f8fafc' : (hub.on ? hubCol : 'rgba(255,255,255,0.22)'));
+    hc.setAttribute('stroke-width', hubSel ? '2.4' : '1.2');
+    hg.appendChild(hc);
+
+    const hl = document.createElementNS(ns, 'text');
+    hl.setAttribute('class', 'rad-lbl');
+    hl.setAttribute('x', '0');
+    hl.setAttribute('y', '-2');
+    hl.textContent = hub.label;
+    hg.appendChild(hl);
+
+    const hs = document.createElementNS(ns, 'text');
+    hs.setAttribute('class', 'rad-sub');
+    hs.setAttribute('x', '0');
+    hs.setAttribute('y', '13');
+    hs.textContent = hub.on ? (isNum(hub.brightnessPct) ? Math.round(hub.brightnessPct) + '%' : 'On') : 'Off';
+    hg.appendChild(hs);
+
+    hg.addEventListener('click', () => {
+      send('lights.target.set', { index: 0 });
+      setRadialOpen(false);
+    });
+    hg.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      send('lights.toggle', { index: 0 });
+    });
+    svg.appendChild(hg);
+  }
+
   function renderLights(msg) {
     const d = msg.data;
     const problem = d && d.problem ? d.problem : '';
@@ -454,34 +1269,35 @@
     setMeta($('ltMeta'), problem || (d && d.available === false ? 'Unavailable' : ''), { stale: !problem && msg.stale, updatedText: msg.updatedText });
     if (!d) { $('ltCtls').classList.add('off'); $('ltTog').classList.add('off'); return; }
     $('ltTarget').textContent = d.targetLabel || '';
+    if ($('ltRadLbl')) $('ltRadLbl').textContent = d.targetLabel || 'Zones';
     $('ltTog').classList.toggle('on', !!d.on);
     $('ltCtls').classList.toggle('off', bad);
     $('ltTog').classList.toggle('off', bad);
 
     const targets = Array.isArray(d.targets) ? d.targets : [];
+    buildRadialSvg(targets, d.targetIndex || 0);
+
     const quick = $('ltQuick'), more = $('ltMore');
     quick.textContent = ''; more.textContent = '';
     $('ltCtls').parentNode.classList.toggle('multi', targets.length > 0);
-    targets.forEach((t, i) => {
+    // Top 2 quick tiles: target 0 + target 1 (or the currently active outer zone in slot 2).
+    const slotIndices = targets.length <= 1 ? [0] : [0, (d.targetIndex > 1 && d.targetIndex < targets.length) ? d.targetIndex : 1];
+    slotIndices.forEach(i => {
+      const t = targets[i];
+      if (!t) return;
       const sel = i === d.targetIndex;
-      if (i < 2) {
-        const tile = el('button', 'qt' + (sel ? ' sel' : '') + (t.on ? ' on' : '') + (t.available === false ? ' gone' : ''));
-        tile.style.setProperty('--c', t.on && t.colorHex ? t.colorHex : '#64748b');
-        const tx = el('span', 'tx');
-        tx.appendChild(el('b', 'ell', t.label));
-        tx.appendChild(el('span', 'mono', t.available === false ? 'Unavailable' : t.on ? (isNum(t.brightnessPct) ? Math.round(t.brightnessPct) + '%' : 'On') : 'Off'));
-        tile.appendChild(tx);
-        const sw = el('span', 'tog' + (t.on ? ' on' : ''));
-        sw.setAttribute('role', 'switch');
-        sw.addEventListener('click', e => { e.stopPropagation(); send('lights.toggle', { index: i }); });
-        tile.appendChild(sw);
-        tile.addEventListener('click', () => send('lights.target.set', { index: i }));
-        quick.appendChild(tile);
-      } else {
-        const b = el('button', 'chip' + (sel ? ' sel' : ''), t.label);
-        b.addEventListener('click', () => send('lights.target.set', { index: i }));
-        more.appendChild(b);
-      }
+      const tile = el('button', 'qt' + (sel ? ' sel' : '') + (t.on ? ' on' : '') + (t.available === false ? ' gone' : ''));
+      tile.style.setProperty('--c', t.on && t.colorHex ? t.colorHex : '#64748b');
+      const tx = el('span', 'tx');
+      tx.appendChild(el('b', 'ell', t.label));
+      tx.appendChild(el('span', 'mono', t.available === false ? 'Unavailable' : t.on ? (isNum(t.brightnessPct) ? Math.round(t.brightnessPct) + '%' : 'On') : 'Off'));
+      tile.appendChild(tx);
+      const sw = el('span', 'tog' + (t.on ? ' on' : ''));
+      sw.setAttribute('role', 'switch');
+      sw.addEventListener('click', e => { e.stopPropagation(); send('lights.toggle', { index: i }); });
+      tile.appendChild(sw);
+      tile.addEventListener('click', () => send('lights.target.set', { index: i }));
+      quick.appendChild(tile);
     });
     $('ltCtls').style.setProperty('--lc', d.on && d.colorHex ? d.colorHex : 'var(--t1)');
 
@@ -799,7 +1615,7 @@
   });
 
   // ---------- Multi-Theme Studio Audio Spectrum Visualizer ----------
-  const VIZ_COLS = 56;
+  const VIZ_COLS = 32;
   const VIZ_THEMES = [
     { id: 'wave', name: 'Dual Wave' },
     { id: 'led', name: 'Retro LED' },
@@ -820,13 +1636,39 @@
   const vizPeak = new Float32Array(VIZ_COLS);
   const vizPeakHold = new Float32Array(VIZ_COLS);
   const vizCanvas = $('vizCanvas');
-  const vizCtx = vizCanvas.getContext('2d');
+  const vizCtx = vizCanvas.getContext('2d', { alpha: false }) || vizCanvas.getContext('2d');
   const vizBadge = $('vizBadge');
+  const VIZ_FRAME_MS = 48; // ~20 fps timer-driven paint (zero 60 Hz requestAnimationFrame compositor wake)
   let vizBadgeTimer = 0;
   let vizActive = false;
   let vizLastFrame = 0;
   let vizLastMsgAt = 0;
-  let vizRaf = 0;
+  let vizTimer = 0;
+  let vizCacheW = 0;
+  let vizCacheOuter = null;
+  let vizCacheCore = null;
+  let vizCacheKitt = null;
+  let vizCacheCyan = null;
+  let vizCacheViolet = null;
+
+  function ensureVizGrads(ctx, cw) {
+    if (vizCacheW === cw && vizCacheOuter) return;
+    vizCacheW = cw;
+    vizCacheOuter = makeRainbowGrad(ctx, cw, false);
+    vizCacheCore = makeRainbowGrad(ctx, cw, true);
+    vizCacheKitt = ctx.createLinearGradient(0, 0, cw, 0);
+    vizCacheKitt.addColorStop(0, '#991b1b');
+    vizCacheKitt.addColorStop(0.5, '#ff1e1e');
+    vizCacheKitt.addColorStop(1, '#991b1b');
+    vizCacheCyan = ctx.createLinearGradient(0, 0, cw, 0);
+    vizCacheCyan.addColorStop(0, '#0066ff');
+    vizCacheCyan.addColorStop(0.5, '#00f0ff');
+    vizCacheCyan.addColorStop(1, '#7c3aed');
+    vizCacheViolet = ctx.createLinearGradient(0, 0, cw, 0);
+    vizCacheViolet.addColorStop(0, '#7c3aed');
+    vizCacheViolet.addColorStop(0.5, '#e879f9');
+    vizCacheViolet.addColorStop(1, '#00f0ff');
+  }
 
   function showVizBadge(name) {
     vizBadge.textContent = name;
@@ -875,17 +1717,13 @@
     return out;
   }
 
-  function drawMirroredWave(ctx, pts, w, h, grad, alpha, blur) {
+  function drawMirroredWave(ctx, pts, w, h, grad, alpha) {
     const midY = h / 2;
     const n = pts.length;
     if (n < 2) return;
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.fillStyle = grad;
-    if (blur > 0) {
-      ctx.shadowColor = 'rgba(168, 85, 247, 0.35)';
-      ctx.shadowBlur = blur;
-    }
     ctx.beginPath();
     // Top half (left -> right)
     ctx.moveTo(pts[0].x, midY);
@@ -910,7 +1748,7 @@
     ctx.restore();
   }
 
-  function drawSmoothStroke(ctx, pts, midY, dir, strokeStyle, lineWidth, alpha, blur) {
+  function drawSmoothStroke(ctx, pts, midY, dir, strokeStyle, lineWidth, alpha) {
     const n = pts.length;
     if (n < 2) return;
     ctx.save();
@@ -919,10 +1757,6 @@
     ctx.lineWidth = lineWidth;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    if (blur > 0) {
-      ctx.shadowColor = 'rgba(255,255,255,0.55)';
-      ctx.shadowBlur = blur;
-    }
     ctx.beginPath();
     ctx.moveTo(pts[0].x, midY + dir * pts[0].y);
     for (let i = 0; i < n - 1; i++) {
@@ -938,11 +1772,13 @@
     ctx.restore();
   }
 
-  function paintVizFrame(ts) {
-    const dt = vizLastFrame ? Math.min(0.05, (ts - vizLastFrame) / 1000) : 0.016;
+  function paintVizFrame() {
+    vizTimer = 0;
+    const ts = performance.now();
+    const dt = vizLastFrame ? Math.min(0.10, (ts - vizLastFrame) / 1000) : 0.05;
     vizLastFrame = ts;
 
-    if (webview && vizActive && vizLastMsgAt && (ts - vizLastMsgAt) > 220) {
+    if (webview && vizActive && vizLastMsgAt && (ts - vizLastMsgAt) > 280) {
       vizActive = false;
       vizTarget.fill(0);
     }
@@ -983,15 +1819,15 @@
     }
     energy /= VIZ_COLS;
 
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
     const cw = vizCanvas.clientWidth || 360;
     const ch = vizCanvas.clientHeight || 86;
-    if (vizCanvas.width !== Math.round(cw * dpr) || vizCanvas.height !== Math.round(ch * dpr)) {
-      vizCanvas.width = Math.round(cw * dpr);
-      vizCanvas.height = Math.round(ch * dpr);
+    if (vizCanvas.width !== cw || vizCanvas.height !== ch) {
+      vizCanvas.width = cw;
+      vizCanvas.height = ch;
     }
-    vizCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    vizCtx.clearRect(0, 0, cw, ch);
+    ensureVizGrads(vizCtx, cw);
+    vizCtx.fillStyle = '#121212';
+    vizCtx.fillRect(0, 0, cw, ch);
 
     const midY = ch * 0.5;
     const isFs = dashEl.classList.contains('vid-open') && dashEl.classList.contains('vid-fs');
@@ -1009,8 +1845,8 @@
       vizCtx.moveTo(0, Math.round(midY) + 0.5); vizCtx.lineTo(cw, Math.round(midY) + 0.5);
       vizCtx.stroke();
 
-      const outerGrad = makeRainbowGrad(vizCtx, cw, false);
-      const coreGrad = makeRainbowGrad(vizCtx, cw, true);
+      const outerGrad = vizCacheOuter;
+      const coreGrad = vizCacheCore;
       const nodes = isFs ? 34 : 24;
       const maxAmp = (ch * 0.5) - 3;
       const gO = groupBands(vizOuter, nodes);
@@ -1022,14 +1858,13 @@
         innerPts.push({ x: Math.min(1, t + 0.012) * cw, y: gI[i] * maxAmp });
       }
       if (anyMoving) {
-        drawMirroredWave(vizCtx, outerPts, cw, ch, outerGrad, 0.28, 16);
-        drawMirroredWave(vizCtx, innerPts, cw, ch, coreGrad, 0.94, 4);
+        drawMirroredWave(vizCtx, outerPts, cw, ch, outerGrad, 0.30);
+        drawMirroredWave(vizCtx, innerPts, cw, ch, coreGrad, 0.94);
+        drawSmoothStroke(vizCtx, outerPts, midY, -1, outerGrad, 1.3, 0.50);
+        drawSmoothStroke(vizCtx, outerPts, midY, 1, outerGrad, 1.3, 0.50);
         vizCtx.save();
-        vizCtx.globalCompositeOperation = 'screen';
-        drawSmoothStroke(vizCtx, outerPts, midY, -1, outerGrad, 1.1, 0.42, 4);
-        drawSmoothStroke(vizCtx, outerPts, midY, 1, outerGrad, 1.1, 0.42, 4);
         vizCtx.strokeStyle = outerGrad;
-        vizCtx.globalAlpha = Math.min(0.26, 0.08 + energy * 0.35);
+        vizCtx.globalAlpha = Math.min(0.28, 0.08 + energy * 0.35);
         vizCtx.lineWidth = 1;
         vizCtx.beginPath(); vizCtx.moveTo(0, midY); vizCtx.lineTo(cw, midY); vizCtx.stroke();
         vizCtx.restore();
@@ -1060,7 +1895,6 @@
           vizCtx.fillRect(x, y, bw, bh);
         }
       }
-      vizCtx.shadowBlur = 0;
     } else if (theme === 'pills') {
       // Mirrored Center-Out Rainbow Pills
       const cols = isFs ? 52 : 34;
@@ -1075,18 +1909,13 @@
         const bh = lvl > 0.02 ? Math.max(6, lvl * (ch - 14)) : 3;
         const x = padX + c * step + (step - bw) * 0.5;
         const y = midY - bh * 0.5;
-        if (lvl > 0.02) {
-          vizCtx.fillStyle = '#ff1a1a';
-        } else {
-          vizCtx.fillStyle = 'rgba(255,26,26,0.18)';
-        }
+        vizCtx.fillStyle = lvl > 0.02 ? '#ff1a1a' : 'rgba(255,26,26,0.18)';
         vizCtx.beginPath();
         vizCtx.roundRect(x, y, bw, bh, bw * 0.5);
         vizCtx.fill();
       }
-      vizCtx.shadowBlur = 0;
     } else if (theme === 'kitt2008') {
-      // Knight Rider: crimson laser oscilloscope wave (clean, no center glow orb)
+      // Knight Rider: crimson laser oscilloscope wave (zero shadowBlur passes)
       const gL = groupBands(vizOuter, isFs ? 44 : 28);
       const pts = [];
       for (let i = 0; i < gL.length; i++) {
@@ -1094,18 +1923,18 @@
         const win = Math.sin(t * Math.PI);
         pts.push({ x: t * cw, y: gL[i] * ((ch * 0.5) - 5) * (0.25 + 0.75 * win) });
       }
-      const cg = vizCtx.createLinearGradient(0, 0, cw, 0);
-      cg.addColorStop(0, '#991b1b'); cg.addColorStop(0.5, '#ff1e1e'); cg.addColorStop(1, '#991b1b');
       if (anyMoving) {
-        drawMirroredWave(vizCtx, pts, cw, ch, cg, 0.35, 10);
-        drawSmoothStroke(vizCtx, pts, midY, -1, '#ff4d4d', 1.6, 0.95, 6);
-        drawSmoothStroke(vizCtx, pts, midY, 1, '#ff4d4d', 1.6, 0.95, 6);
+        drawMirroredWave(vizCtx, pts, cw, ch, vizCacheKitt, 0.36);
+        drawSmoothStroke(vizCtx, pts, midY, -1, 'rgba(255,40,40,0.28)', 4.5, 1);
+        drawSmoothStroke(vizCtx, pts, midY, 1, 'rgba(255,40,40,0.28)', 4.5, 1);
+        drawSmoothStroke(vizCtx, pts, midY, -1, '#ff4d4d', 1.6, 0.95);
+        drawSmoothStroke(vizCtx, pts, midY, 1, '#ff4d4d', 1.6, 0.95);
       }
       vizCtx.strokeStyle = 'rgba(255, 60, 60, 0.45)';
       vizCtx.lineWidth = 1;
       vizCtx.beginPath(); vizCtx.moveTo(0, midY); vizCtx.lineTo(cw, midY); vizCtx.stroke();
     } else if (theme === 'future') {
-      // Orbital Pulse: sleek futuristic twin-phase cyan/violet plasma arcs + horizon scanline + beat sparks
+      // Orbital Pulse: twin-phase cyan/violet plasma arcs + horizon scanline + beat sparks
       const nodes = isFs ? 36 : 24;
       const gO = groupBands(vizOuter, nodes);
       const gP = groupBands(vizPeak, nodes);
@@ -1133,16 +1962,11 @@
       }
 
       if (anyMoving) {
-        const gCyan = vizCtx.createLinearGradient(0, 0, cw, 0);
-        gCyan.addColorStop(0, '#0066ff'); gCyan.addColorStop(0.5, '#00f0ff'); gCyan.addColorStop(1, '#7c3aed');
-        const gViolet = vizCtx.createLinearGradient(0, 0, cw, 0);
-        gViolet.addColorStop(0, '#7c3aed'); gViolet.addColorStop(0.5, '#e879f9'); gViolet.addColorStop(1, '#00f0ff');
-
-        drawMirroredWave(vizCtx, ptsA, cw, ch, gCyan, 0.24, 10);
-        drawSmoothStroke(vizCtx, ptsA, midY, -1, gCyan, 1.8, 0.95, 0);
-        drawSmoothStroke(vizCtx, ptsA, midY, 1, gCyan, 1.8, 0.95, 0);
-        drawSmoothStroke(vizCtx, ptsB, midY, -1, gViolet, 1.2, 0.65, 0);
-        drawSmoothStroke(vizCtx, ptsB, midY, 1, gViolet, 1.2, 0.65, 0);
+        drawMirroredWave(vizCtx, ptsA, cw, ch, vizCacheCyan, 0.26);
+        drawSmoothStroke(vizCtx, ptsA, midY, -1, vizCacheCyan, 1.8, 0.95);
+        drawSmoothStroke(vizCtx, ptsA, midY, 1, vizCacheCyan, 1.8, 0.95);
+        drawSmoothStroke(vizCtx, ptsB, midY, -1, vizCacheViolet, 1.2, 0.65);
+        drawSmoothStroke(vizCtx, ptsB, midY, 1, vizCacheViolet, 1.2, 0.65);
 
         // Floating peak-hold energy sparks above & below the arc
         vizCtx.fillStyle = '#e0f2fe';
@@ -1162,16 +1986,16 @@
       vizCtx.beginPath(); vizCtx.moveTo(0, midY); vizCtx.lineTo(cw, midY); vizCtx.stroke();
     }
 
-    if (vizActive || anyMoving) {
-      vizRaf = requestAnimationFrame(paintVizFrame);
+    if (anyMoving || vizActive) {
+      if (!vizTimer) vizTimer = setTimeout(paintVizFrame, (webview && vizActive) ? 300 : VIZ_FRAME_MS);
     } else {
-      vizRaf = 0;
       vizLastFrame = 0;
     }
   }
 
   function kickViz() {
-    if (!vizRaf) vizRaf = requestAnimationFrame(paintVizFrame);
+    if (vizTimer) { clearTimeout(vizTimer); vizTimer = 0; }
+    paintVizFrame();
   }
 
   function onSpectrum(msg) {
@@ -1179,8 +2003,10 @@
     vizLastMsgAt = performance.now();
     const b = msg.bands;
     if (Array.isArray(b)) {
+      const len = b.length;
       for (let i = 0; i < VIZ_COLS; i++) {
-        vizTarget[i] = isNum(b[i]) ? Math.max(0, Math.min(1, b[i])) : 0;
+        const src = len > 0 ? b[Math.min(len - 1, Math.floor((i * len) / VIZ_COLS))] : 0;
+        vizTarget[i] = isNum(src) ? Math.max(0, Math.min(1, src)) : 0;
       }
     }
     kickViz();
@@ -1234,6 +2060,168 @@
   }
   $('kFocus').addEventListener('animationend', e => e.currentTarget.classList.remove('flash'));
 
+  // ---------- optional teleprompter + recording mode ----------
+  let tpState = { enabled: false, editions: [], activeId: '', widgetRunning: false, recording: false };
+  let tpFilter = 'All';
+  let tpSelectedId = '';
+  let tpQuietAc = localStorage.getItem('sd_quiet_ac') !== '0';
+
+  function fmtSec(sec) {
+    sec = Math.max(0, Math.round(sec || 0));
+    const m = Math.floor(sec / 60), s = sec % 60;
+    return '~' + m + ':' + pad2(s);
+  }
+
+  function setTpOpen(open) {
+    const ov = $('tpOverlay');
+    if (!ov) return;
+    ov.classList.toggle('open', !!open);
+    ov.setAttribute('aria-hidden', open ? 'false' : 'true');
+    if (open) send('teleprompter.refresh');
+  }
+
+  function syncTpChrome() {
+    const enabled = tpState.enabled === true;
+    if ($('kRec')) {
+      $('kRec').classList.toggle('hide', !enabled);
+      $('kRec').classList.toggle('on', !!tpState.recording);
+      $('kRec').querySelector('span').textContent = tpState.recording ? 'Recording' : 'Record';
+    }
+    if ($('kTp')) {
+      $('kTp').classList.toggle('hide', !enabled);
+      $('kTp').classList.toggle('on', !!tpState.widgetRunning);
+    }
+    if ($('kFocus')) {
+      $('kFocus').classList.toggle('hide', enabled);
+    }
+    if ($('tpHudPill')) {
+      $('tpHudPill').textContent = tpState.widgetRunning ? 'HUD live' : 'HUD off';
+      $('tpHudPill').classList.toggle('live', !!tpState.widgetRunning);
+    }
+    if ($('tpCloseHud')) $('tpCloseHud').classList.toggle('hide', !tpState.widgetRunning);
+    if ($('tpQuietAc')) $('tpQuietAc').classList.toggle('on', !!tpQuietAc);
+    if ($('tpRecBtn')) $('tpRecBtn').classList.toggle('on', !!tpState.recording);
+    if ($('tpRecLbl')) $('tpRecLbl').textContent = tpState.recording ? 'Stop Record' : 'Record: Blue';
+  }
+
+  function renderTpDetail() {
+    const box = $('tpDetail');
+    if (!box) return;
+    const ed = (tpState.editions || []).find(x => x.id === tpSelectedId) || (tpState.editions || [])[0];
+    if (!ed) {
+      box.innerHTML = '<div class="tp-det-empty">No scripts indexed yet. Add scripts to your teleprompter server to launch them into the floating HUD.</div>';
+      return;
+    }
+    tpSelectedId = ed.id;
+    box.textContent = '';
+    box.appendChild(el('div', 'tp-det-ttl', ed.title || 'Untitled'));
+    const meta = el('div', 'tp-det-meta mono');
+    meta.appendChild(el('span', 'tp-tag', ed.edition || 'Cut'));
+    if (ed.project) meta.appendChild(el('span', 'tp-proj', ed.project));
+    meta.appendChild(el('span', null, fmtSec(ed.estSeconds) + ' · ' + (ed.wordCount || 0) + 'w · ' + (ed.wpm || 150) + ' WPM'));
+    box.appendChild(meta);
+    if (ed.notes) box.appendChild(el('div', 'tp-det-notes', ed.notes));
+    box.appendChild(el('div', 'tp-det-prev', ed.preview || 'Click Launch to load this script into the floating teleprompter HUD.'));
+    const cta = el('div', 'tp-det-cta');
+    const launchBtn = el('button', 'tp-btn-main', tpState.widgetRunning && tpState.activeId === ed.id ? 'Reload in Floating HUD' : 'Launch Floating HUD');
+    launchBtn.type = 'button';
+    launchBtn.addEventListener('click', () => send('teleprompter.launch', { editionId: ed.id }));
+    cta.appendChild(launchBtn);
+    box.appendChild(cta);
+  }
+
+  function renderTeleprompter(msg) {
+    if (msg && msg.data) tpState = msg.data;
+    syncTpChrome();
+    if (tpState.enabled !== true) return;
+
+    const eds = Array.isArray(tpState.editions) ? tpState.editions : [];
+    const counts = new Map();
+    counts.set('All', eds.length);
+    for (const e of eds) {
+      const grp = (e.project || '').trim() || 'Global';
+      counts.set(grp, (counts.get(grp) || 0) + 1);
+    }
+    if (!counts.has(tpFilter)) tpFilter = 'All';
+
+    const fbar = $('tpFilters');
+    if (fbar) {
+      fbar.textContent = '';
+      for (const [name, cnt] of counts.entries()) {
+        const b = el('button', 'tp-fbtn' + (name === tpFilter ? ' sel' : ''));
+        b.type = 'button';
+        b.appendChild(document.createTextNode(name + ' '));
+        b.appendChild(el('b', 'mono', String(cnt)));
+        b.addEventListener('click', () => { tpFilter = name; renderTeleprompter(null); });
+        fbar.appendChild(b);
+      }
+    }
+
+    const filtered = tpFilter === 'All'
+      ? eds
+      : eds.filter(e => (((e.project || '').trim() || 'Global') === tpFilter));
+    if (!filtered.some(x => x.id === tpSelectedId)) {
+      tpSelectedId = (filtered.find(x => x.id === tpState.activeId) || filtered[0] || {}).id || '';
+    }
+
+    const list = $('tpList');
+    if (list) {
+      list.textContent = '';
+      if (!filtered.length) {
+        list.appendChild(el('li', 'empty', 'No scripts in this project yet'));
+      } else {
+        for (const e of filtered) {
+          const isLive = tpState.widgetRunning && e.id === tpState.activeId;
+          const li = el('li', (e.id === tpSelectedId ? 'sel ' : '') + (isLive ? 'live' : ''));
+          const left = el('div');
+          left.appendChild(el('div', 'tp-row-ttl ell', e.title || 'Untitled'));
+          const m = el('div', 'tp-row-meta mono');
+          m.appendChild(el('span', 'tp-tag', e.edition || 'Cut'));
+          m.appendChild(el('span', 'tp-proj', (e.project || '').trim() || 'Global'));
+          m.appendChild(el('span', null, fmtSec(e.estSeconds) + ' · ' + (e.wpm || 150) + 'wpm'));
+          left.appendChild(m);
+          li.appendChild(left);
+
+          const btn = el('button', 'tp-launch-sm', isLive ? 'Live' : 'Launch');
+          btn.type = 'button';
+          btn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            tpSelectedId = e.id;
+            renderTeleprompter(null);
+            send('teleprompter.launch', { editionId: e.id });
+          });
+          li.appendChild(btn);
+
+          li.addEventListener('click', () => {
+            tpSelectedId = e.id;
+            renderTeleprompter(null);
+          });
+          list.appendChild(li);
+        }
+      }
+    }
+    renderTpDetail();
+  }
+
+  if ($('kTp')) $('kTp').addEventListener('click', () => setTpOpen(!$('tpOverlay').classList.contains('open')));
+  if ($('tpClose')) $('tpClose').addEventListener('click', () => setTpOpen(false));
+  if ($('tpCloseHud')) $('tpCloseHud').addEventListener('click', () => send('teleprompter.close'));
+  if ($('tpQuietAc')) {
+    $('tpQuietAc').addEventListener('click', () => {
+      tpQuietAc = !tpQuietAc;
+      localStorage.setItem('sd_quiet_ac', tpQuietAc ? '1' : '0');
+      syncTpChrome();
+    });
+  }
+  function triggerRecordToggle() {
+    const turningOn = !tpState.recording;
+    send('record.toggle', { quietAc: tpQuietAc });
+    if (turningOn) setTpOpen(true);
+  }
+  if ($('kRec')) $('kRec').addEventListener('click', triggerRecordToggle);
+  if ($('tpRecBtn')) $('tpRecBtn').addEventListener('click', triggerRecordToggle);
+  syncTpChrome();
+
   // ---------- pc ----------
   function renderPc(msg) {
     const d = msg.data;
@@ -1245,15 +2233,200 @@
     $('pcNetWrap').classList.toggle('offline', !d.online);
   }
 
+  // ---------- 60fps pixel-tracked smooth scrolling + horizontal Stream Deck / Earnings carousel ----------
+  const smoothScrollStates = new WeakMap();
+  let wheelHitCache = { x: -999, y: -999, ts: 0, el: null };
+
+  function resetSmoothScroll(node) {
+    if (!node) return;
+    const st = smoothScrollStates.get(node);
+    if (!st) return;
+    if (st.raf) {
+      cancelAnimationFrame(st.raf);
+      st.raf = 0;
+    }
+    st.pos = 0;
+    st.target = 0;
+    st.lastFrame = 0;
+  }
+
+  function stepSmoothScroll(node, st, now) {
+    const dt = st.lastFrame ? Math.min(48, Math.max(1, now - st.lastFrame)) : 16.67;
+    st.lastFrame = now;
+
+    const maxScroll = Math.max(0, node.scrollHeight - node.clientHeight);
+    if (st.target > maxScroll) st.target = maxScroll;
+    if (st.target < 0) st.target = 0;
+
+    const alpha = 1 - Math.exp(-dt / Math.max(12, st.tau));
+    st.pos += (st.target - st.pos) * alpha;
+
+    if (Math.abs(st.target - st.pos) < 0.35) {
+      st.pos = st.target;
+      node.scrollTop = st.pos;
+      st.raf = 0;
+      st.lastFrame = 0;
+      return;
+    }
+
+    node.scrollTop = st.pos;
+    st.raf = requestAnimationFrame(t => stepSmoothScroll(node, st, t));
+  }
+
+  function applySmoothScroll(node, pxDelta, tauMs) {
+    if (!node || !pxDelta || !isFinite(pxDelta)) return;
+    const maxScroll = Math.max(0, node.scrollHeight - node.clientHeight);
+    if (maxScroll <= 1) return;
+
+    let st = smoothScrollStates.get(node);
+    if (!st) {
+      st = { pos: node.scrollTop, target: node.scrollTop, tau: tauMs, raf: 0, lastFrame: 0 };
+      smoothScrollStates.set(node, st);
+    }
+
+    if (!st.raf || Math.abs(node.scrollTop - st.pos) > 3) {
+      st.pos = node.scrollTop;
+      if (!st.raf) st.target = node.scrollTop;
+    }
+
+    st.tau = tauMs;
+    st.target = Math.max(0, Math.min(maxScroll, st.target + pxDelta));
+
+    if (node.id === 't3List') {
+      t3ScrollBusyUntil = performance.now() + 380;
+    }
+
+    if (!st.raf) {
+      st.lastFrame = performance.now();
+      st.raf = requestAnimationFrame(t => stepSmoothScroll(node, st, t));
+    }
+  }
+
+  function snapDeckCarousel() {
+    const w = getDeckSlideWidth();
+    const raw = deckTargetPx / w;
+    const diff = raw - deckGestureStartSlide;
+    let nextSlide;
+    if (Math.abs(diff) < 0.14) {
+      nextSlide = deckGestureStartSlide;
+    } else if (Math.abs(diff) < 1.15) {
+      nextSlide = Math.max(0, Math.min(2, deckGestureStartSlide + (diff > 0 ? 1 : -1)));
+    } else {
+      nextSlide = Math.max(0, Math.min(2, Math.round(raw)));
+    }
+    goToDeckSlide(nextSlide, false);
+  }
+
+  function handleDeckCardWheel(axisDelta, isNativePx) {
+    if (!axisDelta || !isFinite(axisDelta)) return;
+    const now = performance.now();
+    if (now < deckPointerDownUntil || now < deckClickLockUntil) return;
+
+    const w = getDeckSlideWidth();
+    if (!deckDragging) {
+      deckDragging = true;
+      deckGestureStartSlide = Math.max(0, Math.min(2, Math.round(deckPosPx / w)));
+    }
+    deckLastScrollAt = now;
+
+    let dp;
+    if (isNativePx) {
+      dp = axisDelta * 1.15;
+      deckTau = 20;
+    } else {
+      const isDiscreteNotch = Math.abs(axisDelta) >= 115 && (axisDelta % 120 === 0);
+      if (isDiscreteNotch) {
+        dp = (axisDelta / 120) * (w * 0.48);
+        deckTau = 62;
+      } else {
+        dp = (axisDelta / 120) * (w * 1.35);
+        deckTau = 20;
+      }
+    }
+
+    const maxPx = 2 * w;
+    if ((deckTargetPx <= 0 && dp < 0) || (deckTargetPx >= maxPx && dp > 0)) {
+      dp *= 0.22;
+    }
+    const maxOver = w * 0.14;
+    deckTargetPx = Math.max(-maxOver, Math.min(maxPx + maxOver, deckTargetPx + dp));
+
+    kickDeckRaf();
+    clearTimeout(deckSnapTimer);
+    deckSnapTimer = setTimeout(snapDeckCarousel, 130);
+  }
+
+  function findScrollableAt(vx, vy) {
+    const now = performance.now();
+    let hit = wheelHitCache.el;
+    if (!hit || !hit.isConnected || Math.abs(vx - wheelHitCache.x) > 3 || Math.abs(vy - wheelHitCache.y) > 3 || (now - wheelHitCache.ts) > 85) {
+      hit = document.elementFromPoint(vx, vy);
+      wheelHitCache = { x: vx, y: vy, ts: now, el: hit };
+    }
+    return hit;
+  }
+
+  function resolveScrollNode(hit) {
+    if (!hit) return null;
+    const fast = hit.closest('#t3List, #tpList, #tpDetail');
+    if (fast && fast.scrollHeight > fast.clientHeight + 1) return fast;
+    let node = hit;
+    while (node && node !== document.body && node !== document.documentElement) {
+      const oy = getComputedStyle(node).overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && node.scrollHeight > node.clientHeight + 1) return node;
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  function onWheel(msg) {
+    const dx = isNum(msg.dx) ? msg.dx : 0;
+    const dy = isNum(msg.dy) ? msg.dy : 0;
+    if (!dx && !dy) return;
+
+    const vx = Math.max(0, Math.min(innerWidth - 1, (isNum(msg.x) ? msg.x : 0) * innerWidth));
+    const vy = Math.max(0, Math.min(innerHeight - 1, (isNum(msg.y) ? msg.y : 0) * innerHeight));
+    const hit = findScrollableAt(vx, vy);
+    if (!hit) return;
+
+    if (hit.closest('#elCard')) {
+      const axis = Math.abs(dx) >= Math.abs(dy) ? dx : -dy;
+      handleDeckCardWheel(axis, false);
+      return;
+    }
+
+    if (dy !== 0) {
+      const scroller = resolveScrollNode(hit);
+      if (scroller) {
+        const isDiscreteNotch = Math.abs(dy) >= 115 && (dy % 120 === 0);
+        const px = isDiscreteNotch ? -(dy / 120) * 76 : -(dy / 120) * 92;
+        const tau = isDiscreteNotch ? 68 : 20;
+        applySmoothScroll(scroller, px, tau);
+      }
+    }
+  }
+
+  // Fallback native wheel listener on #elCard (non-WorkerW / browser preview)
+  if ($('elCard')) {
+    $('elCard').addEventListener('wheel', e => {
+      const axis = Math.abs(e.deltaX) >= Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (!axis) return;
+      e.preventDefault();
+      handleDeckCardWheel(axis, true);
+    }, { passive: false });
+  }
+
   // ---------- dispatch ----------
   const RENDER = {
-    weather: renderWeather, earnings: renderEarnings, comingUp: renderComingUp,
+    weather: renderWeather, deck: renderDeck, deckToast: renderDeckToast, earnings: renderEarnings,
+    comingUp: renderComingUp, t3Sessions: renderT3Sessions, teleprompter: renderTeleprompter,
     lights: renderLights, media: renderMedia, musicVideo: renderMusicVideo, shortcuts: renderShortcuts, pc: renderPc
   };
 
   function render(msg) {
     if (!msg) return;
     if (msg.type === 'spectrum') { onSpectrum(msg); return; }
+    if (msg.type === 'wheel') { onWheel(msg); return; }
     if (msg.type !== 'card') return;
     const fn = RENDER[msg.card];
     if (fn) fn(msg);

@@ -40,7 +40,8 @@ internal sealed class SourceHost : IDisposable
                 id.ValueKind == System.Text.Json.JsonValueKind.String && id.GetString() is { Length: > 0 and <= 200 } s)
                 _comingUp.MarkDone(s);
         });
-        var pc = new PcSource(_env).Poller;
+        var pcSource = new PcSource(_env);
+        var pc = pcSource.Poller;
         Ha = new HaClient(Http, HaBase(config), () => _env.Secrets.Get("haToken"));
         _lights = new LightsSource(_env, Ha);
         _reminders = new RemindersSource(_env, Ha, _comingUp.Poller.Kick);
@@ -56,12 +57,21 @@ internal sealed class SourceHost : IDisposable
         var spectrum = new SpectrumSource(host.Bridge);
         var shortcuts = new ShortcutsSource(_env, Ha, host.OpenSettings);
         shortcuts.Register(host.Router);
-        _owned.AddRange([weather, _earnings, _comingUp.Poller, pc, _lights.Poller, media, musicVideo, musicLights, spectrum, shortcuts, _reminders, _push]);
+        var deck = new DeckSource(_env, Ha, _lights.Poller.Kick);
+        deck.Register(host.Router);
+        var t3Sessions = new T3SessionsSource(_env, host.FocusAppByProcessName);
+        t3Sessions.Register(host.Router);
+        var teleprompter = new TeleprompterSource(_env, Ha, _lights.Poller.Kick);
+        teleprompter.Register(host.Router);
+        _owned.AddRange([weather, _earnings, _comingUp.Poller, t3Sessions.Poller, teleprompter.Poller, pc, pcSource, _lights.Poller, media, musicVideo, musicLights, spectrum, shortcuts, deck.Poller, _reminders, _push]);
         host.SettingsRequested += ShowSettings;
         host.DatesRequested += ShowDates;
         _ = media.Start();
         spectrum.Start();
         shortcuts.Start();
+        deck.Poller.Start();
+        t3Sessions.Poller.Start();
+        teleprompter.Poller.Start();
 
         weather.Start();
         _earnings.Start();

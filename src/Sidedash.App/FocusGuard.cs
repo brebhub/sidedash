@@ -21,6 +21,7 @@ internal sealed class FocusGuard : IDisposable
     private long _lastAt;
     private IntPtr _rootFg;
     private long _rootFgAt = long.MinValue;
+    private long _suppressRestoreUntil = long.MinValue;
 
     public FocusGuard(Func<IntPtr> dashHandle)
     {
@@ -40,6 +41,7 @@ internal sealed class FocusGuard : IDisposable
     /// </summary>
     public void RestoreIfStolen(long eventTick)
     {
+        if (Environment.TickCount64 < _suppressRestoreUntil) return;
         var dash = _dash();
         if (dash == IntPtr.Zero) return;
         var fg = Native.GetForegroundWindow();
@@ -57,6 +59,81 @@ internal sealed class FocusGuard : IDisposable
 
     /// <summary>For triggers without a precise time: treats the last second as the event window.</summary>
     public void RestoreIfStolen() => RestoreIfStolen(Environment.TickCount64 - 1000);
+
+    /// <summary>Intentionally brings a target desktop app (matched by process name prefix) to the foreground and suppresses FocusGuard restore briefly so it does not undo the switch.</summary>
+    public bool FocusAppByProcessName(string processPrefix)
+    {
+        IntPtr found = IntPtr.Zero;
+        uint foundPid = 0;
+        string foundTitle = "";
+        var sb = new System.Text.StringBuilder(256);
+        Native.EnumWindows((hwnd, _) =>
+        {
+            if (!Native.IsWindowVisible(hwnd)) return true;
+            Native.GetWindowThreadProcessId(hwnd, out var pid);
+            if (pid == 0 || pid == _ownPid) return true;
+            try
+            {
+                using var proc = System.Diagnostics.Process.GetProcessById((int)pid);
+                if (!proc.ProcessName.StartsWith(processPrefix, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            catch { return true; }
+
+            var rect = Native.RectOf(hwnd);
+            if (rect.Width < 200 || rect.Height < 150) return true;
+            sb.Clear();
+            Native.GetWindowText(hwnd, sb, sb.Capacity);
+            found = hwnd;
+            foundPid = pid;
+            foundTitle = sb.ToString();
+            return false;
+        }, IntPtr.Zero);
+
+        if (found == IntPtr.Zero)
+        {
+            Log.Info($"focus guard: no visible window found for process '{processPrefix}'");
+            return false;
+        }
+
+        var beforeFg = Native.GetForegroundWindow();
+        _suppressRestoreUntil = Environment.TickCount64 + 2500;
+        _last = found;
+        _lastAt = Environment.TickCount64;
+
+        Native.AllowSetForegroundWindow(-1);
+        if (foundPid != 0) Native.AllowSetForegroundWindow((int)foundPid);
+        if (Native.IsIconic(found)) Native.ShowWindow(found, Native.SW_RESTORE);
+
+        // Attach to current foreground thread + SendInput nudge + topmost pulse fallback so Windows Foreground Lock yields
+        var curTid = Native.GetCurrentThreadId();
+        var fgTid = beforeFg != IntPtr.Zero ? Native.GetWindowThreadProcessId(beforeFg, out _) : 0;
+        var tgtTid = Native.GetWindowThreadProcessId(found, out _);
+        var attachedFg = fgTid != 0 && fgTid != curTid && Native.AttachThreadInput(curTid, fgTid, true);
+        var attachedTgt = tgtTid != 0 && tgtTid != curTid && Native.AttachThreadInput(curTid, tgtTid, true);
+        bool ok;
+        try
+        {
+            Native.BringWindowToTop(found);
+            ok = HandBack(found);
+            if (Native.GetForegroundWindow() != found)
+            {
+                Native.SetWindowPos(found, Native.HWND_TOPMOST, 0, 0, 0, 0,
+                    Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_SHOWWINDOW);
+                Native.SetWindowPos(found, Native.HWND_NOTOPMOST, 0, 0, 0, 0,
+                    Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_SHOWWINDOW);
+                ok = HandBack(found);
+            }
+        }
+        finally
+        {
+            if (attachedTgt) Native.AttachThreadInput(curTid, tgtTid, false);
+            if (attachedFg) Native.AttachThreadInput(curTid, fgTid, false);
+        }
+
+        var nowFg = Native.GetForegroundWindow();
+        Log.Info($"focus guard: focused '{processPrefix}' ('{foundTitle}') before=0x{beforeFg:X} target=0x{found:X} after=0x{nowFg:X} ok={ok} fgMatch={nowFg == found}");
+        return nowFg == found;
+    }
 
     private void OnForeground(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
     {
@@ -89,7 +166,7 @@ internal sealed class FocusGuard : IDisposable
     private static bool HandBack(IntPtr target)
     {
         if (Native.SetForegroundWindow(target)) return true;
-        var nudge = new[] { new Native.MOUSE_INPUT() };
+        var nudge = new[] { new Native.MOUSE_INPUT { type = 0, mi = new Native.MOUSEINPUT { dwFlags = Native.MOUSEEVENTF_MOVE } } };
         Native.SendInput(1, nudge, System.Runtime.InteropServices.Marshal.SizeOf<Native.MOUSE_INPUT>());
         return Native.SetForegroundWindow(target);
     }

@@ -60,7 +60,8 @@ internal sealed class MusicLightsSource : IDisposable
     {
         var targets = _env.Config().LightTargets is { Count: > 0 } t ? t : new SidedashConfig().LightTargets;
         var matched = targets
-            .Where(x => string.Equals(x.Label, "Strips", StringComparison.OrdinalIgnoreCase)
+            .Where(x => string.Equals(x.Label, "Desk & PC", StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(x.Label, "Strips", StringComparison.OrdinalIgnoreCase)
                      || string.Equals(x.Label, "PC", StringComparison.OrdinalIgnoreCase))
             .ToList();
         if (matched.Count == 0) matched = targets.Take(2).ToList();
